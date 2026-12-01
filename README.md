@@ -267,6 +267,8 @@ All query commands support `--json` for scripts and LLM/IDE integrations.
 
 `report unprogrammed-verbs` lists verb definitions that exist in the DB metadata but have no stored verb program (`hasProgram: false`). These are separate from unused programmed code; they can represent placeholders, command affordances, inherited behavior markers, or intentionally blank verb slots. The served HTML report includes them in an `Unprogrammed Verbs` tab.
 
+In the dynamic report app, **Code Bugs** includes **Unprogrammed Verbs**, **Duplicate Verbs**, **Pass-Only (Discard Result)**, and **Pass-Only (Return Result)**. The pass-only filters identify programmed verbs whose only executable statement is `pass(@args);` or `return pass(@args);`, respectively. Both ignore standalone top-level string comments. Removal safety has not been evaluated. Each duplicate row lists the verb IDs sharing a signature on one object. A signature uses the case-insensitive set of verb aliases and the direct object, preposition, and indirect object specs. Use **Generate From Latest Extract** to add these filters and findings to a new run for an existing database.
+
 `run-report` runs the full local pipeline from a ToastStunt checkpoint DB and writes a persistent report run:
 
 ```text

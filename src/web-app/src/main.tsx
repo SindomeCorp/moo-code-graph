@@ -368,7 +368,7 @@ function App() {
           <span>Bucket</span>
           <select value={bucket} onChange={(event) => switchBucket(event.target.value)}>
             <option value="">All buckets ({selectedWorkspace?.count ?? 0})</option>
-            {bucketOptions.map((entry) => <option key={entry.bucket} value={entry.bucket}>{entry.bucket} ({entry.count})</option>)}
+            {bucketOptions.map((entry) => <option key={entry.bucket} value={entry.bucket}>{labelIssueBucket(entry.bucket)} ({entry.count})</option>)}
           </select>
         </label>
         <label>
@@ -383,7 +383,7 @@ function App() {
       <section className="bucket-strip">
         {bucketOptions.map((entry) => (
           <button key={entry.bucket} className={bucket === entry.bucket ? "active" : ""} onClick={() => switchBucket(bucket === entry.bucket ? "" : entry.bucket)}>
-            {entry.bucket}<strong>{entry.count}</strong>
+            {labelIssueBucket(entry.bucket)}<strong>{entry.count}</strong>
           </button>
         ))}
       </section>
@@ -1850,6 +1850,14 @@ async function postReportJob(path: string): Promise<ReportJob> {
     if (existing) return existing;
     throw cause;
   }
+}
+
+function labelIssueBucket(bucket: string): string {
+  if (bucket === "unprogrammed_verbs") return "Unprogrammed Verbs";
+  if (bucket === "duplicate_verbs") return "Duplicate Verbs";
+  if (bucket === "pass_only_verbs") return "Pass-Only (Discard Result)";
+  if (bucket === "return_pass_only_verbs") return "Pass-Only (Return Result)";
+  return bucket;
 }
 
 function labelWorkspace(workspace: WorkspaceKey): string {

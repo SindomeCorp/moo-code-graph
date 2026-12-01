@@ -143,10 +143,10 @@ interface WorkspaceDefinition {
 const DEFAULT_REPORTS_DIR = "reports";
 const REPORT_SCHEMA_VERSION = "dynamic-report/v1";
 const WORKSPACES: WorkspaceDefinition[] = [
-  { workspace: "code_bugs", label: "Code Bugs", domains: ["moo_bug"] },
+  { workspace: "code_bugs", label: "Code Bugs", domains: ["moo_bug", "unprogrammed_verbs", "duplicate_verbs", "pass_only_verbs"] },
   { workspace: "code_insights", label: "Code Improvements", domains: ["code_insights"] },
   { workspace: "mutation_invariants", label: "Mutation / Invariants", domains: ["mutation_invariants"] },
-  { workspace: "dead_code", label: "Dead Code", domains: ["unused_verbs", "unprogrammed_verbs"] },
+  { workspace: "dead_code", label: "Dead Code", domains: ["unused_verbs"] },
   { workspace: "handled_expected", label: "Handled / Expected", domains: ["handled_inline", "external_entrypoints"] },
   { workspace: "graph_refinement", label: "Dynamic Resolution", domains: ["graph_refinement"] }
 ];
@@ -410,11 +410,12 @@ function flattenReportItems(report: IssueWebReport): StoredReportItem[] {
       for (const reason of bucket.reasons) {
         for (const issue of reason.issues) {
           const description = issue.description ?? describeIssue(issue);
-          const searchText = buildSearchText(workspace, domain.domain, bucket.bucket, reason.reason, issue, description);
+          const storedBucket = domain.domain === "unprogrammed_verbs" ? domain.domain : bucket.bucket;
+          const searchText = buildSearchText(workspace, domain.domain, storedBucket, reason.reason, issue, description);
           items.push({
             workspace,
             domain: domain.domain,
-            bucket: bucket.bucket,
+            bucket: storedBucket,
             reason: reason.reason,
             ref: issue.ref,
             refKind: issue.refKind,
@@ -451,11 +452,17 @@ function summarizeStoredReport(
     parseErrors: parseErrors.samples,
     workspaces: WORKSPACES.map((workspace) => {
       const rows = items.filter((item) => item.workspace === workspace.workspace);
+      const bucketCounts = new Map(countBy(rows, (item) => item.bucket));
+      if (workspace.workspace === "code_bugs") {
+        for (const bucket of ["unprogrammed_verbs", "duplicate_verbs", "pass_only_verbs", "return_pass_only_verbs"]) {
+          if (!bucketCounts.has(bucket)) bucketCounts.set(bucket, 0);
+        }
+      }
       return {
         workspace: workspace.workspace,
         label: workspace.label,
         count: rows.length,
-        buckets: countBy(rows, (item) => item.bucket).map(([bucket, count]) => ({
+        buckets: [...bucketCounts].map(([bucket, count]) => ({
           bucket,
           count,
           reasons: countBy(rows.filter((item) => item.bucket === bucket), (item) => item.reason).map(([reason, reasonCount]) => ({ reason, count: reasonCount }))
