@@ -5,12 +5,15 @@ import { loadResolvedGraph } from "../query/queryResolvedGraph.js";
 import { reportIssues, type IssueBucket, type IssueDomain, type IssueFinding } from "../report/reportIssues.js";
 import {
   reportUnusedVerbs,
+  verbFindingBase,
   type ExternalEntrypointBucket,
   type ExternalEntrypointFinding,
   type UnusedVerbBucket,
   type UnusedVerbFinding
 } from "../report/reportUnusedVerbs.js";
 import { reportUnprogrammedVerbs, type UnprogrammedVerbBucket, type UnprogrammedVerbFinding } from "../report/reportUnprogrammedVerbs.js";
+import { reportDuplicateVerbs } from "../report/reportDuplicateVerbs.js";
+import { reportPassOnlyVerbs } from "../report/reportPassOnlyVerbs.js";
 import { reportCodeInsights, type CodeInsightBucket, type CodeInsightFinding } from "../report/reportCodeInsights.js";
 import { reportMutationInvariants, type MutationInvariantBucket, type MutationInvariantFinding } from "../report/reportMutationInvariants.js";
 import type { ReportConfig } from "../report/reportConfig.js";
@@ -51,8 +54,8 @@ export interface IssueWebReport {
   buckets: IssueWebReportBucket[];
 }
 
-export type IssueWebReportDomainKey = IssueDomain | "unused_verbs" | "external_entrypoints" | "unprogrammed_verbs" | "code_insights" | "mutation_invariants";
-export type IssueWebReportBucketKey = IssueBucket | UnusedVerbBucket | ExternalEntrypointBucket | UnprogrammedVerbBucket | CodeInsightBucket | MutationInvariantBucket;
+export type IssueWebReportDomainKey = IssueDomain | "unused_verbs" | "external_entrypoints" | "unprogrammed_verbs" | "duplicate_verbs" | "pass_only_verbs" | "code_insights" | "mutation_invariants";
+export type IssueWebReportBucketKey = IssueBucket | UnusedVerbBucket | ExternalEntrypointBucket | UnprogrammedVerbBucket | "duplicate_verbs" | "pass_only_verbs" | "return_pass_only_verbs" | CodeInsightBucket | MutationInvariantBucket;
 
 export interface IssueWebReportDomain {
   domain: IssueWebReportDomainKey;
@@ -80,11 +83,11 @@ export type IssueWebReportIssue = (IssueFinding | VerbDefinitionWebFinding | Cod
 };
 
 export interface VerbDefinitionWebFinding {
-  domain: "unused_verbs" | "external_entrypoints" | "unprogrammed_verbs";
-  bucket: UnusedVerbBucket | ExternalEntrypointBucket | UnprogrammedVerbBucket;
+  domain: "unused_verbs" | "external_entrypoints" | "unprogrammed_verbs" | "duplicate_verbs" | "pass_only_verbs";
+  bucket: UnusedVerbBucket | ExternalEntrypointBucket | UnprogrammedVerbBucket | "duplicate_verbs" | "pass_only_verbs" | "return_pass_only_verbs";
   refKind: "verb_definition";
   ref: string;
-  reason: UnusedVerbBucket | ExternalEntrypointBucket | UnprogrammedVerbBucket;
+  reason: VerbDefinitionWebFinding["bucket"];
   sourceVerbId: string;
   sourceVerbName?: string;
   sourceObject: string;
@@ -97,8 +100,8 @@ export interface VerbDefinitionWebFinding {
   argumentSpecs: [string, string, string];
   hasExecute: boolean;
   isProgrammatic: boolean;
-  callerCount: number;
-  selfCallerCount: number;
+  callerCount?: number;
+  selfCallerCount?: number;
   reachability?: Array<"external_entrypoint" | "static_moo_call">;
   entrypointKind?: string;
   matchedConvention?: string;
@@ -186,6 +189,8 @@ export async function buildIssueWebReport(options: BuildIssueWebReportOptions): 
       examplesPerBucket: Number.MAX_SAFE_INTEGER
     });
     domains.push(await buildUnprogrammedVerbDomain(unprogrammed.buckets, sourceCache, contextLines, examplesPerReason));
+    domains.push(await buildDuplicateVerbDomain(sourceExtractDir, examplesPerReason));
+    domains.push(await buildPassOnlyVerbDomain(sourceExtractDir, sourceCache, contextLines, examplesPerReason));
   }
   const codeInsights = await reportCodeInsights({
     resolvedDir: options.resolvedDir,
@@ -444,6 +449,93 @@ function unprogrammedVerbIssue(finding: UnprogrammedVerbFinding): VerbDefinition
     callerCount: finding.callerCount,
     selfCallerCount: finding.selfCallerCount
   };
+}
+
+async function buildDuplicateVerbDomain(extractDir: string, examplesPerReason: number): Promise<IssueWebReportDomain> {
+  const groups = await reportDuplicateVerbs(extractDir);
+  const issues = groups.slice(0, examplesPerReason).map(([first, ...others]): IssueWebReportIssue => {
+    const base = verbFindingBase(first!, { total: 0, self: 0 });
+    const names = base.names.join(" ") || base.primaryName;
+    const ids = [base.verbId, ...others.map((verb) => verb.id)].join(", ");
+    return {
+      domain: "duplicate_verbs",
+      bucket: "duplicate_verbs",
+      reason: "duplicate_verbs",
+      refKind: "verb_definition",
+      ref: `${base.verbId} ${base.object}:${base.primaryName}`,
+      description: `Verbs ${ids} share the signature "${names}" (${base.argumentSpecs.join(" ")}) on ${base.object}.`,
+      sourceVerbId: base.verbId,
+      sourceVerbName: base.primaryName,
+      sourceObject: base.object,
+      sourcePath: base.sourcePath ?? "",
+      line: 0,
+      column: 0,
+      permissions: base.permissions,
+      prepositions: base.prepositions,
+      argumentSpecs: base.argumentSpecs,
+      hasExecute: base.hasExecute,
+      isProgrammatic: base.isProgrammatic
+    };
+  });
+  const count = groups.length;
+  return {
+    domain: "duplicate_verbs",
+    count,
+    buckets: [{
+      bucket: "duplicate_verbs",
+      count,
+      reasons: [{ reason: "duplicate_verbs", count, includedCount: issues.length, truncated: issues.length < count, issues }]
+    }]
+  };
+}
+
+async function buildPassOnlyVerbDomain(
+  extractDir: string,
+  sourceCache: SourceFileCache,
+  contextLines: number,
+  examplesPerReason: number
+): Promise<IssueWebReportDomain> {
+  const findings = await reportPassOnlyVerbs(extractDir);
+  const domain = "pass_only_verbs";
+  const forms = [
+    { form: "pass", bucket: "pass_only_verbs", description: "This verb forwards all arguments and discards the result of pass(@args)." },
+    { form: "return_pass", bucket: "return_pass_only_verbs", description: "This verb forwards all arguments and returns the result of pass(@args)." }
+  ] as const;
+  const buckets = await Promise.all(forms.map(async ({ form, bucket, description }): Promise<IssueWebReportBucket> => {
+    const matches = findings.filter((finding) => finding.form === form);
+    const issues = await Promise.all(matches.slice(0, examplesPerReason).map(async ({ verb, line, column }): Promise<IssueWebReportIssue> => {
+      const base = verbFindingBase(verb, { total: 0, self: 0 });
+      const sourcePath = base.sourcePath ?? "";
+      const snippet = await sourceCache.readSnippet(sourcePath, line, contextLines);
+      return {
+        domain,
+        bucket,
+        reason: bucket,
+        refKind: "verb_definition",
+        ref: `${base.verbId} ${base.object}:${base.primaryName}`,
+        description: `${description} Removal safety has not been evaluated.`,
+        sourceVerbId: base.verbId,
+        sourceVerbName: base.primaryName,
+        sourceObject: base.object,
+        sourcePath,
+        line,
+        column,
+        permissions: base.permissions,
+        prepositions: base.prepositions,
+        argumentSpecs: base.argumentSpecs,
+        hasExecute: base.hasExecute,
+        isProgrammatic: base.isProgrammatic,
+        ...(snippet ? { sourceSnippet: snippet } : {})
+      };
+    }));
+    const count = matches.length;
+    return {
+      bucket,
+      count,
+      reasons: [{ reason: bucket, count, includedCount: issues.length, truncated: issues.length < count, issues }]
+    };
+  }));
+  return { domain, count: findings.length, buckets };
 }
 
 async function buildCodeInsightsDomain(
@@ -992,6 +1084,8 @@ function domainLabel(domain: IssueWebReportDomainKey): string {
   if (domain === "unused_verbs") return "Unused Verbs";
   if (domain === "external_entrypoints") return "External Entrypoints";
   if (domain === "unprogrammed_verbs") return "Unprogrammed Verbs";
+  if (domain === "duplicate_verbs") return "Duplicate Verbs";
+  if (domain === "pass_only_verbs") return "Pass-Only Verbs";
   if (domain === "code_insights") return "Code Improvements";
   if (domain === "mutation_invariants") return "Mutation / Invariants";
   switch (domain) {
@@ -1005,6 +1099,9 @@ function domainLabel(domain: IssueWebReportDomainKey): string {
 }
 
 function bucketLabel(bucket: IssueWebReportBucketKey): string {
+  if (bucket === "duplicate_verbs") return "Duplicate Verbs";
+  if (bucket === "pass_only_verbs") return "Pass-Only (Discard Result)";
+  if (bucket === "return_pass_only_verbs") return "Pass-Only (Return Result)";
   if (bucket === "high_complexity") return "High Complexity";
   if (bucket === "large_verb") return "Large Verbs";
   if (bucket === "deep_nesting") return "Deep Nesting";

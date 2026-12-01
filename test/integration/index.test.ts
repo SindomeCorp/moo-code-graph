@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -1335,6 +1335,132 @@ test("resolve creates conservative identity edges and unresolved refs", async ()
   } finally {
     await rm(graphDir, { recursive: true, force: true });
     await rm(resolvedDir, { recursive: true, force: true });
+  }
+});
+
+test("stored code issue filters list unprogrammed verbs and group exact duplicate signatures", async () => {
+  const root = await mkdtemp(join(tmpdir(), "moo-code-graph-verb-issues-"));
+  try {
+    const extractDir = join(root, "extract");
+    const graphDir = join(root, "graph");
+    const resolvedDir = join(root, "resolved");
+    const runDir = join(root, "fixture", "run");
+    await cp(fixture, extractDir, { recursive: true });
+    const verb = {
+      kind: "verb", objectId: 20, object: "#20", names: ["ALIAS_TEST", "TEST"], primaryName: "ALIAS_TEST",
+      hasProgram: false, permissionsRaw: 168, prepositions: ["none"]
+    };
+    const definitions = [
+      { ...verb, id: "#20:2", verbIndex: 2 },
+      { ...verb, id: "#20:3", verbIndex: 3, permissionsRaw: 152 },
+      { ...verb, id: "#20:4", verbIndex: 4, prepositions: ["any"] },
+      { ...verb, id: "#20:5", verbIndex: 5, names: ["TEST"], primaryName: "TEST" },
+      { ...verb, id: "#30:11", verbIndex: 11, objectId: 30, object: "#30" }
+    ];
+    await appendFile(join(extractDir, "verbs.jsonl"), definitions.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    await indexMooCodeGraph({ extractDir, outputDir: graphDir });
+    await resolveMooCodeGraph({ extractDir, graphDir, outputDir: resolvedDir });
+    await materializeReportRun({ dbName: "fixture", runId: "run", runDir, reportDir: join(runDir, "report"), resolvedDir });
+
+    const unprogrammed = await readReportItems(root, "fixture", "run", { workspace: "code_bugs", bucket: "unprogrammed_verbs" });
+    assert.equal(unprogrammed.total, 20);
+    assert(unprogrammed.items.some((item) => item.sourceVerbId === "#20:2" && item.sourcePath === ""));
+    assert(!unprogrammed.items.some((item) => item.sourceVerbId === "#20:0"));
+
+    const duplicates = await readReportItems(root, "fixture", "run", { workspace: "code_bugs", bucket: "duplicate_verbs", q: "#20:2" });
+    assert.equal(duplicates.total, 1);
+    assert.match(duplicates.items[0]!.description, /#20:0, #20:2 share the signature/);
+    assert.equal((await readReportItems(root, "fixture", "run", { workspace: "code_bugs", bucket: "duplicate_verbs" })).total, 1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the Code Bugs query lists both pass-only forms in separate buckets", async () => {
+  const root = await mkdtemp(join(tmpdir(), "moo-code-graph-pass-only-test-"));
+  try {
+    const extractDir = join(root, "extract");
+    const graphDir = join(root, "graph");
+    const resolvedDir = join(root, "resolved");
+    const runDir = join(root, "fixture", "run");
+    await cp(fixture, extractDir, { recursive: true });
+    const cases = [
+      ["bare", "pass(@args);"],
+      ["commented", '\n"before";\n  pass ( @ args\n );\n"after";'],
+      ["return_pass", "return pass(@args);"],
+      ["return_commented", '"before";\n  return\n    pass ( @ args );\n"after";'],
+      ["return_different_arg", "return pass(@other);"],
+      ["return_extra_arg", "return pass(@args, 1);"],
+      ["return_trailing_comma", "return pass(@args,);"],
+      ["return_nested", "if (1) return pass(@args); endif"],
+      ["return_extra_statement", "x = 1; return pass(@args);"],
+      ["return_missing_semicolon", "return pass(@args)"],
+      ["return_quoted_pattern", '"return pass(@args);";'],
+      ["return_wrapped_call", "return (pass(@args));"],
+      ["return_modified_result", "return pass(@args) + 1;"],
+      ["return_without_value", "return;"],
+      ["plain_arg", "pass(args);"],
+      ["different_arg", "pass(@other);"],
+      ["no_arguments", "pass();"],
+      ["extra_arg", "pass(@args, 1);"],
+      ["trailing_comma", "pass(@args,);"],
+      ["nested", "if (1) pass(@args); endif"],
+      ["extra_statement", "pass(@args); return;"],
+      ["empty_statement", "pass(@args);;"],
+      ["missing_semicolon", "pass(@args)"],
+      ["broken_after_pass", "pass(@args); if ("],
+      ["quoted_pattern", '"pass(@args);";'],
+      ["wrapped_call", "(pass(@args));"],
+      ["wrapped_arg", "pass(@(args));"],
+      ["member_call", "this:pass(@args);"],
+      ["parenthesized_string", '("before"); pass(@args);'],
+      ["unprogrammed", undefined]
+    ] as const;
+    const records = [];
+    for (const [index, [name, source]] of cases.entries()) {
+      const verbIndex = index + 2;
+      const sourcePath = `verb_code/pass-only-test-${name}.moo`;
+      records.push({
+        kind: "verb", objectId: 20, object: "#20", id: `#20:${verbIndex}`, verbIndex,
+        names: [name], primaryName: name, hasProgram: source !== undefined,
+        ...(source === undefined ? {} : { sourcePath })
+      });
+      if (source !== undefined) await writeFile(join(extractDir, sourcePath), source);
+    }
+    await appendFile(join(extractDir, "verbs.jsonl"), records.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    await indexMooCodeGraph({ extractDir, outputDir: graphDir });
+    await resolveMooCodeGraph({ extractDir, graphDir, outputDir: resolvedDir });
+    const { summary } = await materializeReportRun({
+      dbName: "fixture", runId: "run", runDir, reportDir: join(runDir, "report"), resolvedDir
+    });
+    const buckets = summary.workspaces.find((workspace) => workspace.workspace === "code_bugs")!.buckets;
+    assert.equal(buckets.find((bucket) => bucket.bucket === "pass_only_verbs")?.count, 2);
+    assert.equal(buckets.find((bucket) => bucket.bucket === "return_pass_only_verbs")?.count, 2);
+    assert(summary.parseErrorCount > 0);
+
+    const passOnly = await readReportItems(root, "fixture", "run", { workspace: "code_bugs", bucket: "pass_only_verbs" });
+    assert.equal(passOnly.total, 2);
+    assert.deepEqual(passOnly.items.map((item) => item.sourceVerbId).sort(), ["#20:2", "#20:3"]);
+    const commented = passOnly.items.find((item) => item.sourceVerbId === "#20:3")!;
+    assert.equal(commented.line, 2);
+    assert.equal(commented.column, 2);
+    assert.equal(commented.issue.sourceSnippet?.lines.find((line) => line.highlight)?.text, "  pass ( @ args");
+    assert.match(commented.description, /discards the result/);
+
+    const returnPassOnly = await readReportItems(root, "fixture", "run", { workspace: "code_bugs", bucket: "return_pass_only_verbs" });
+    assert.equal(returnPassOnly.total, 2);
+    assert.deepEqual(returnPassOnly.items.map((item) => item.sourceVerbId).sort(), ["#20:4", "#20:5"]);
+    const returnCommented = returnPassOnly.items.find((item) => item.sourceVerbId === "#20:5")!;
+    assert.equal(returnCommented.line, 1);
+    assert.equal(returnCommented.column, 2);
+    assert.equal(returnCommented.issue.sourceSnippet?.lines.find((line) => line.highlight)?.text, "  return");
+    assert.match(returnCommented.description, /returns the result/);
+
+    const unprogrammed = await readReportItems(root, "fixture", "run", { workspace: "code_bugs", bucket: "unprogrammed_verbs" });
+    assert(unprogrammed.items.some((item) => item.sourceVerbName === "unprogrammed"));
+    assert(!unprogrammed.items.some((item) => ["#20:2", "#20:3", "#20:4", "#20:5"].includes(item.sourceVerbId)));
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
