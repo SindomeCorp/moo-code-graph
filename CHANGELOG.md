@@ -4,6 +4,12 @@ Changes are listed by date, newest first.
 
 ## 2026-12-21
 
+### SQLite refresh performance
+
+- Pinned the extractor to 0.1.7. Scheduled refreshes now request only the property references needed for resolution and use a temporary SQLite index for lookups.
+- Removed a duplicate validation pass, reused control flow information during parsing and resolved one verb at a time. Candidate edges stream to disk even for large loops.
+- Kept the SQLite schema, source, evidence, query API and report workflow intact. Evidence insertion order can change. Use explicit sorting for direct SQL reads.
+
 ### SQLite and remote queries
 
 - Added SQLite export and local queries for snapshot status, verb callers, dependencies and object references.

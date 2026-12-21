@@ -1,9 +1,7 @@
 import { access, stat } from "node:fs/promises";
-import { createReadStream } from "node:fs";
-import { createInterface } from "node:readline/promises";
 import { join } from "node:path";
 import type { ExtractedVerbRecord } from "@sindomecorp/toaststunt-db-extractor";
-import { readJsonl } from "../load/JsonlReader.js";
+import { streamJsonl } from "../load/JsonlReader.js";
 
 export interface ValidationIssue {
   message: string;
@@ -30,53 +28,31 @@ export async function validateExtractDir(extractDir: string): Promise<Validation
     errors.push({ message: "Missing verb_code directory", path: verbCodeDir });
   }
 
-  for (const jsonl of ["objects.jsonl", "verbs.jsonl", "properties.jsonl", "property_values.jsonl", "core_candidates.jsonl"]) {
+  for (const jsonl of ["objects.jsonl", "properties.jsonl", "property_values.jsonl", "core_candidates.jsonl"]) {
     try {
-      await validateJsonlParseable(join(extractDir, jsonl));
+      for await (const _row of streamJsonl(join(extractDir, jsonl))) { /* validate without retaining rows */ }
     } catch (cause) {
       errors.push({ message: cause instanceof Error ? cause.message : String(cause), path: join(extractDir, jsonl) });
     }
   }
 
-  let verbs: ExtractedVerbRecord[] = [];
-  try {
-    verbs = await readJsonl<ExtractedVerbRecord>(join(extractDir, "verbs.jsonl"));
-  } catch {
-    return { valid: false, errors, warnings };
-  }
-
   const ids = new Set<string>();
   const sourcePaths = new Set<string>();
-  for (const verb of verbs) {
-    if (ids.has(verb.id)) errors.push({ message: `Duplicate verb id ${verb.id}` });
-    ids.add(verb.id);
-    if (!verb.hasProgram || !verb.sourcePath) continue;
-    if (sourcePaths.has(verb.sourcePath)) errors.push({ message: `Duplicate programmed verb sourcePath ${verb.sourcePath}` });
-    sourcePaths.add(verb.sourcePath);
-    await requireReadable(join(extractDir, verb.sourcePath), errors);
+  const path = join(extractDir, "verbs.jsonl");
+  try {
+    for await (const verb of streamJsonl<ExtractedVerbRecord>(path)) {
+      if (ids.has(verb.id)) errors.push({ message: `Duplicate verb id ${verb.id}` });
+      ids.add(verb.id);
+      if (!verb.hasProgram || !verb.sourcePath) continue;
+      if (sourcePaths.has(verb.sourcePath)) errors.push({ message: `Duplicate programmed verb sourcePath ${verb.sourcePath}` });
+      sourcePaths.add(verb.sourcePath);
+      await requireReadable(join(extractDir, verb.sourcePath), errors);
+    }
+  } catch (cause) {
+    errors.push({ message: cause instanceof Error ? cause.message : String(cause), path });
   }
 
   return { valid: errors.length === 0, errors, warnings };
-}
-
-async function validateJsonlParseable(path: string): Promise<void> {
-  const input = createReadStream(path, { encoding: "utf8" });
-  const lines = createInterface({ input, crlfDelay: Infinity });
-  let lineNumber = 0;
-  try {
-    for await (const line of lines) {
-      lineNumber += 1;
-      if (!line.trim()) continue;
-      try {
-        JSON.parse(line);
-      } catch (cause) {
-        throw new Error(`Invalid JSONL in ${path} at line ${lineNumber}: ${cause instanceof Error ? cause.message : String(cause)}`);
-      }
-    }
-  } finally {
-    lines.close();
-    input.destroy();
-  }
 }
 
 async function requireReadable(path: string, errors: ValidationIssue[]): Promise<void> {

@@ -1,3 +1,5 @@
+import { createReadStream } from "node:fs";
+import { createInterface } from "node:readline/promises";
 import { readFile } from "node:fs/promises";
 
 export async function readJsonl<T>(path: string): Promise<T[]> {
@@ -14,4 +16,26 @@ export async function readJsonl<T>(path: string): Promise<T[]> {
     }
   }
   return records;
+}
+
+export async function* streamJsonl<T>(path: string): AsyncGenerator<T> {
+  const input = createReadStream(path, { encoding: "utf8" });
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  let lineNumber = 0;
+  try {
+    for await (const line of lines) {
+      lineNumber += 1;
+      if (!line.trim()) continue;
+      let record: T;
+      try {
+        record = JSON.parse(line) as T;
+      } catch (cause) {
+        throw new Error(`Invalid JSONL in ${path} at line ${lineNumber}: ${cause instanceof Error ? cause.message : String(cause)}`);
+      }
+      yield record;
+    }
+  } finally {
+    lines.close();
+    input.destroy();
+  }
 }

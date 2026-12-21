@@ -1,6 +1,4 @@
-import { createReadStream } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { createInterface } from "node:readline/promises";
 import { join } from "node:path";
 import type {
   CoreCandidateRecord,
@@ -14,10 +12,9 @@ import { JsonlWriter } from "../emit/JsonlWriter.js";
 import { CodeGraphError } from "../errors/CodeGraphError.js";
 import { analyzeLocalFlow, type LocalFlowAnalysis } from "../flow/analyzeLocalFlow.js";
 import type { InferredReceiverCandidateFact, KnownObjectBindingInput, LocalVariableStateFact, VariableUseInput } from "../flow/types.js";
-import { readJsonl } from "../load/JsonlReader.js";
+import { readJsonl, streamJsonl } from "../load/JsonlReader.js";
 import { loadCoreCandidates } from "../load/loadCoreCandidates.js";
 import { loadExtractManifest } from "../load/loadExtractManifest.js";
-import { loadObjects } from "../load/loadObjects.js";
 import { loadProperties } from "../load/loadProperties.js";
 import { loadVerbs } from "../load/loadVerbs.js";
 import { createEmptyResolveStats } from "./StatsCollector.js";
@@ -55,10 +52,8 @@ interface GraphManifest {
 }
 
 export async function resolveMooCodeGraph(options: ResolveMooCodeGraphOptions): Promise<ResolveResult> {
-  const startedAt = new Date().toISOString();
-
   options.onProgress?.({ phase: "load_graph", message: "Loading raw graph facts" });
-  const graphManifest = await loadGraphManifest(options.graphDir);
+  const manifest = await loadGraphManifest(options.graphDir);
   const callsites = await readJsonl<CallsiteInput>(join(options.graphDir, "code_facts", "callsites.jsonl"));
   const functionCalls = await readJsonl<FunctionCallInput>(join(options.graphDir, "code_facts", "function_calls.jsonl"));
   const propertyAccesses = await readJsonl<PropertyAccessInput>(join(options.graphDir, "code_facts", "property_accesses.jsonl"));
@@ -70,166 +65,211 @@ export async function resolveMooCodeGraph(options: ResolveMooCodeGraphOptions): 
   const systemObjectRefs = await readJsonl<SystemObjectRefInput>(join(options.graphDir, "code_facts", "system_object_refs.jsonl"));
   const objectRefs = await readJsonl<ObjectRefInput>(join(options.graphDir, "code_facts", "object_refs.jsonl"));
 
+  const propertyValues = await loadRelevantPropertyValues(options.extractDir, propertyAccesses);
+  return resolveBatches(options, buildPropertyValueIndex(propertyValues), consume => consume({
+    callsites, functionCalls, propertyAccesses, assignments, localBindings, destructuringBindings, loopBindings, branchGuards, systemObjectRefs, objectRefs
+  }), manifest);
+}
+
+interface FactBatch {
+  callsites: CallsiteInput[];
+  functionCalls: FunctionCallInput[];
+  propertyAccesses: PropertyAccessInput[];
+  assignments: AssignmentInput[];
+  localBindings: LocalBindingInput[];
+  destructuringBindings: DestructuringBindingInput[];
+  loopBindings: LoopBindingInput[];
+  branchGuards: BranchGuardInput[];
+  systemObjectRefs: SystemObjectRefInput[];
+  objectRefs: ObjectRefInput[];
+}
+
+export interface PropertyLookup {
+  get(key: string): Pick<ExtractedPropertyValueRecord, "value"> | undefined;
+}
+
+// Flow and guards are local to a single verb. Only metadata is shared between batches.
+export async function resolveBatches(
+  options: ResolveMooCodeGraphOptions,
+  propertyValueIndex: PropertyLookup,
+  produce: (consume: (facts: FactBatch) => Promise<void>) => Promise<void>,
+  manifest?: GraphManifest
+): Promise<ResolveResult> {
+  const startedAt = new Date().toISOString();
   options.onProgress?.({ phase: "load_extract", message: "Loading extractor metadata" });
   const extractManifest = await loadExtractManifest(options.extractDir);
   const coreCandidates = await loadCoreCandidates(options.extractDir);
-  const objects = await loadObjects(options.extractDir);
   const properties = await loadProperties(options.extractDir);
-  const propertyValues = await loadRelevantPropertyValues(options.extractDir, propertyAccesses);
   const verbs = await loadVerbs(options.extractDir);
   const coreBySymbol = buildCoreCandidateMap(coreCandidates);
-  const objectMap = buildObjectMap(objects);
+  const objectMap = await buildObjectMap(options.extractDir);
   const objectIds = new Set(objectMap.keys());
   const verbIndex = buildVerbIndex(verbs);
   const verbById = buildVerbIdMap(verbs);
   const propertyIndex = buildPropertyIndex(properties);
-  const propertyValueIndex = buildPropertyValueIndex(propertyValues);
-  const propertyAccessTextIndex = buildPropertyAccessTextIndex(propertyAccesses);
   const sourceVerbNames = buildSourceVerbNameMap(verbs);
-  const localBindingIndex = buildLocalBindingIndex(localBindings);
-  const destructuringBindingIndex = buildVariableBindingIndex(destructuringBindings);
-  const loopBindingIndex = buildVariableBindingIndex(loopBindings);
-  const objectFlowBindingIndex = buildObjectFlowBindingIndex(
-    assignments,
-    propertyAccessTextIndex,
-    coreBySymbol,
-    objectMap,
-    propertyValueIndex,
-    localBindingIndex,
-    destructuringBindingIndex,
-    loopBindingIndex
-  );
-  const loopObjectBindingIndex = buildLoopObjectBindingIndex(
-    loopBindings,
-    propertyAccessTextIndex,
-    coreBySymbol,
-    objectMap,
-    propertyValueIndex,
-    localBindingIndex,
-    destructuringBindingIndex,
-    loopBindingIndex,
-    objectFlowBindingIndex
-  );
-  const flowAnalysis = analyzeLocalFlow({
-    assignments,
-    destructuringBindings,
-    loopBindings,
-    knownObjectBindings: [
-      ...buildKnownLocalObjectBindings(localBindings, coreBySymbol, objectMap),
-      ...buildKnownIsaGuardBindings(branchGuards, coreBySymbol, objectMap, localBindingIndex, objectFlowBindingIndex, loopObjectBindingIndex),
-      ...buildKnownValidGuardBindings(branchGuards),
-      ...buildKnownMatchFailureGuardBindings(branchGuards),
-      ...flattenObjectFlowBindings(objectFlowBindingIndex, sourceByVerbId(localBindings, assignments, loopBindings), "object_property_assignment"),
-      ...flattenObjectFlowBindings(loopObjectBindingIndex, sourceByVerbId(localBindings, assignments, loopBindings), "contents_loop")
-    ]
-  });
-  const inferredReceiverCandidates = flowAnalysis.buildInferredReceiverCandidates(variableReceiverUses(callsites, propertyAccesses));
-  const sourceLines = new SourceLineCache(options.extractDir);
-
   const stats = createEmptyResolveStats();
-  stats.systemObjectRefCount = systemObjectRefs.length;
-  stats.literalObjectRefCount = objectRefs.length;
-
-  options.onProgress?.({ phase: "resolve_system_objects", total: systemObjectRefs.length });
-  const rootFunctionCallKeys = buildRootFunctionCallKeySet(functionCalls);
-  const systemObjectResult = resolveSystemObjectRefs(
-    systemObjectRefs,
-    coreBySymbol,
-    objectIds,
-    propertyIndex,
-    rootFunctionCallKeys,
-    sourceVerbNames
-  );
-  stats.resolvedSystemObjectRefCount = systemObjectResult.systemObjectEdges.length;
-  stats.unresolvedSystemObjectRefCount = systemObjectResult.unresolvedRefs.length;
-  stats.rootPropertyRefCount = systemObjectResult.rootPropertyEdges.length;
-  stats.resolvedRootPropertyRefCount = systemObjectResult.rootPropertyEdges.length;
-
-  options.onProgress?.({ phase: "resolve_literal_objects", total: objectRefs.length });
-  const literalObjectResult = resolveLiteralObjectRefs(objectRefs, objectIds, sourceVerbNames);
-  stats.resolvedLiteralObjectRefCount = literalObjectResult.literalObjectEdges.length;
-  stats.unresolvedLiteralObjectRefCount = literalObjectResult.unresolvedRefs.length;
-
-  options.onProgress?.({ phase: "resolve_verb_calls", total: callsites.length });
-  const verbCallResult = await resolveVerbCallCandidates(
-    callsites,
-    coreBySymbol,
-    objectMap,
-    verbIndex,
-    sourceVerbNames,
-    localBindingIndex,
-    destructuringBindingIndex,
-    loopBindingIndex,
-    objectFlowBindingIndex,
-    loopObjectBindingIndex,
-    flowAnalysis,
-    branchGuards,
-    sourceLines
-  );
-  stats.staticVerbCallsiteCount = verbCallResult.staticVerbCallsiteCount;
-  stats.resolvedVerbCallCandidateCount = verbCallResult.verbCallCandidateEdges.length;
-  stats.inheritedVerbCallCandidateCount = verbCallResult.verbCallCandidateEdges.filter((edge) => edge.inheritanceDepth > 0).length;
-  stats.guardedVerbCallCount = verbCallResult.guardedVerbCallEdges.length;
-  stats.unresolvedVerbCallCandidateCount = verbCallResult.unresolvedRefs.length;
-  const rootVerbCallResult = resolveRootVerbFunctionCalls(functionCalls, objectMap, verbIndex, sourceVerbNames);
-  stats.rootVerbFunctionCallCount = rootVerbCallResult.rootVerbFunctionCallCount;
-  stats.resolvedRootVerbFunctionCallCount = rootVerbCallResult.rootVerbCallEdges.length;
-  stats.unresolvedRootVerbFunctionCallCount = rootVerbCallResult.unresolvedRefs.length;
-
-  options.onProgress?.({ phase: "resolve_property_accesses", total: propertyAccesses.length });
-  const propertyResult = await resolvePropertyAccesses(
-    propertyAccesses,
-    coreBySymbol,
-    objectMap,
-    propertyIndex,
-    verbById,
-    propertyValueIndex,
-    propertyAccessTextIndex,
-    sourceVerbNames,
-    localBindingIndex,
-    destructuringBindingIndex,
-    loopBindingIndex,
-    objectFlowBindingIndex,
-    loopObjectBindingIndex,
-    flowAnalysis,
-    branchGuards,
-    sourceLines
-  );
-  stats.staticPropertyAccessCount = propertyResult.staticPropertyAccessCount;
-  stats.resolvedPropertyCandidateCount = propertyResult.propertyCandidateEdges.length;
-  stats.inheritedPropertyCandidateCount = propertyResult.propertyCandidateEdges.filter((edge) => edge.inheritanceDepth > 0).length;
-  stats.builtInPropertyCandidateCount = propertyResult.propertyCandidateEdges.filter((edge) => edge.resolutionKind === "built_in_property").length;
-  stats.guardedPropertyAccessCount = propertyResult.guardedPropertyAccessEdges.length;
-  stats.unresolvedPropertyAccessCount = propertyResult.unresolvedPropertyAccessFindings.length;
-  stats.localVariableStateCount = flowAnalysis.states.length;
-  stats.inferredReceiverCandidateCount = inferredReceiverCandidates.length;
-
   if (options.overwrite) await rm(options.outputDir, { recursive: true, force: true });
   await mkdir(join(options.outputDir, "edges"), { recursive: true });
   await mkdir(join(options.outputDir, "findings"), { recursive: true });
   await mkdir(join(options.outputDir, "flow"), { recursive: true });
 
-  options.onProgress?.({ phase: "emit_edges", message: "Writing resolved edges" });
-  await writeEdges(options.outputDir, options.pretty ?? false, {
-    systemObjectEdges: systemObjectResult.systemObjectEdges,
-    rootPropertyEdges: systemObjectResult.rootPropertyEdges,
-    rootVerbCallEdges: rootVerbCallResult.rootVerbCallEdges,
-    literalObjectEdges: literalObjectResult.literalObjectEdges,
-    verbCallCandidateEdges: verbCallResult.verbCallCandidateEdges,
-    propertyCandidateEdges: propertyResult.propertyCandidateEdges,
-    guardedPropertyAccessEdges: propertyResult.guardedPropertyAccessEdges,
-    guardedVerbCallEdges: verbCallResult.guardedVerbCallEdges,
-    unresolvedRefs: [
-      ...systemObjectResult.unresolvedRefs,
-      ...literalObjectResult.unresolvedRefs,
-      ...verbCallResult.unresolvedRefs,
-      ...rootVerbCallResult.unresolvedRefs
-    ],
-    unresolvedVerbCallFindings: await buildUnresolvedVerbCallFindings([...verbCallResult.unresolvedRefs, ...rootVerbCallResult.unresolvedRefs], sourceLines),
-    unresolvedPropertyAccessFindings: propertyResult.unresolvedPropertyAccessFindings,
-    localVariableStates: flowAnalysis.states,
-    inferredReceiverCandidates
-  });
+  const writers = createEdgeWriters(options.outputDir, options.pretty ?? false);
+  try {
+    await produce(consume);
+  } finally {
+    await Promise.all(Object.values(writers).map(writer => writer.close()));
+  }
+
+  async function consume({
+    callsites, functionCalls, propertyAccesses, assignments, localBindings, destructuringBindings, loopBindings, branchGuards, systemObjectRefs, objectRefs
+  }: FactBatch) {
+    const propertyAccessTextIndex = buildPropertyAccessTextIndex(propertyAccesses);
+    const localBindingIndex = buildLocalBindingIndex(localBindings);
+    const destructuringBindingIndex = buildVariableBindingIndex(destructuringBindings);
+    const loopBindingIndex = buildVariableBindingIndex(loopBindings);
+    const objectFlowBindingIndex = buildObjectFlowBindingIndex(
+      assignments,
+      propertyAccessTextIndex,
+      coreBySymbol,
+      objectMap,
+      propertyValueIndex,
+      localBindingIndex,
+      destructuringBindingIndex,
+      loopBindingIndex
+    );
+    const loopObjectBindingIndex = buildLoopObjectBindingIndex(
+      loopBindings,
+      propertyAccessTextIndex,
+      coreBySymbol,
+      objectMap,
+      propertyValueIndex,
+      localBindingIndex,
+      destructuringBindingIndex,
+      loopBindingIndex,
+      objectFlowBindingIndex
+    );
+    const flowAnalysis = analyzeLocalFlow({
+      assignments,
+      destructuringBindings,
+      loopBindings,
+      knownObjectBindings: [
+        ...buildKnownLocalObjectBindings(localBindings, coreBySymbol, objectMap),
+        ...buildKnownIsaGuardBindings(branchGuards, coreBySymbol, objectMap, localBindingIndex, objectFlowBindingIndex, loopObjectBindingIndex),
+        ...buildKnownValidGuardBindings(branchGuards),
+        ...buildKnownMatchFailureGuardBindings(branchGuards),
+        ...flattenObjectFlowBindings(objectFlowBindingIndex, sourceByVerbId(localBindings, assignments, loopBindings), "object_property_assignment"),
+        ...flattenObjectFlowBindings(loopObjectBindingIndex, sourceByVerbId(localBindings, assignments, loopBindings), "contents_loop")
+      ]
+    });
+    const inferredReceiverCandidates = flowAnalysis.buildInferredReceiverCandidates(variableReceiverUses(callsites, propertyAccesses));
+    const sourceLines = new SourceLineCache(options.extractDir);
+
+    stats.systemObjectRefCount += systemObjectRefs.length;
+    stats.literalObjectRefCount += objectRefs.length;
+
+    options.onProgress?.({ phase: "resolve_system_objects", total: systemObjectRefs.length });
+    const rootFunctionCallKeys = buildRootFunctionCallKeySet(functionCalls);
+    const systemObjectResult = resolveSystemObjectRefs(
+      systemObjectRefs,
+      coreBySymbol,
+      objectIds,
+      propertyIndex,
+      rootFunctionCallKeys,
+      sourceVerbNames
+    );
+    stats.resolvedSystemObjectRefCount += systemObjectResult.systemObjectEdges.length;
+    stats.unresolvedSystemObjectRefCount += systemObjectResult.unresolvedRefs.length;
+    stats.rootPropertyRefCount += systemObjectResult.rootPropertyEdges.length;
+    stats.resolvedRootPropertyRefCount += systemObjectResult.rootPropertyEdges.length;
+
+    options.onProgress?.({ phase: "resolve_literal_objects", total: objectRefs.length });
+    const literalObjectResult = resolveLiteralObjectRefs(objectRefs, objectIds, sourceVerbNames);
+    stats.resolvedLiteralObjectRefCount += literalObjectResult.literalObjectEdges.length;
+    stats.unresolvedLiteralObjectRefCount += literalObjectResult.unresolvedRefs.length;
+
+    options.onProgress?.({ phase: "resolve_verb_calls", total: callsites.length });
+    const verbCallResult = await resolveVerbCallCandidates(
+      callsites,
+      coreBySymbol,
+      objectMap,
+      verbIndex,
+      sourceVerbNames,
+      localBindingIndex,
+      destructuringBindingIndex,
+      loopBindingIndex,
+      objectFlowBindingIndex,
+      loopObjectBindingIndex,
+      flowAnalysis,
+      branchGuards,
+      sourceLines,
+      async edge => {
+        stats.resolvedVerbCallCandidateCount++;
+        if (edge.inheritanceDepth > 0) stats.inheritedVerbCallCandidateCount++;
+        await writers.verbCallCandidateWriter.write(edge);
+      }
+    );
+    stats.staticVerbCallsiteCount += verbCallResult.staticVerbCallsiteCount;
+    stats.guardedVerbCallCount += verbCallResult.guardedVerbCallEdges.length;
+    stats.unresolvedVerbCallCandidateCount += verbCallResult.unresolvedRefs.length;
+    const rootVerbCallResult = resolveRootVerbFunctionCalls(functionCalls, objectMap, verbIndex, sourceVerbNames);
+    stats.rootVerbFunctionCallCount += rootVerbCallResult.rootVerbFunctionCallCount;
+    stats.resolvedRootVerbFunctionCallCount += rootVerbCallResult.rootVerbCallEdges.length;
+    stats.unresolvedRootVerbFunctionCallCount += rootVerbCallResult.unresolvedRefs.length;
+
+    options.onProgress?.({ phase: "resolve_property_accesses", total: propertyAccesses.length });
+    const propertyResult = await resolvePropertyAccesses(
+      propertyAccesses,
+      coreBySymbol,
+      objectMap,
+      propertyIndex,
+      verbById,
+      propertyValueIndex,
+      propertyAccessTextIndex,
+      sourceVerbNames,
+      localBindingIndex,
+      destructuringBindingIndex,
+      loopBindingIndex,
+      objectFlowBindingIndex,
+      loopObjectBindingIndex,
+      flowAnalysis,
+      branchGuards,
+      sourceLines,
+      async edge => {
+        stats.resolvedPropertyCandidateCount++;
+        if (edge.inheritanceDepth > 0) stats.inheritedPropertyCandidateCount++;
+        if (edge.resolutionKind === "built_in_property") stats.builtInPropertyCandidateCount++;
+        await writers.propertyCandidateWriter.write(edge);
+      }
+    );
+    stats.staticPropertyAccessCount += propertyResult.staticPropertyAccessCount;
+    stats.guardedPropertyAccessCount += propertyResult.guardedPropertyAccessEdges.length;
+    stats.unresolvedPropertyAccessCount += propertyResult.unresolvedPropertyAccessFindings.length;
+    stats.localVariableStateCount += flowAnalysis.states.length;
+    stats.inferredReceiverCandidateCount += inferredReceiverCandidates.length;
+
+    options.onProgress?.({ phase: "emit_edges", message: "Writing resolved edges" });
+    await writeEdges(writers, {
+      systemObjectEdges: systemObjectResult.systemObjectEdges,
+      rootPropertyEdges: systemObjectResult.rootPropertyEdges,
+      rootVerbCallEdges: rootVerbCallResult.rootVerbCallEdges,
+      literalObjectEdges: literalObjectResult.literalObjectEdges,
+      guardedPropertyAccessEdges: propertyResult.guardedPropertyAccessEdges,
+      guardedVerbCallEdges: verbCallResult.guardedVerbCallEdges,
+      unresolvedRefs: [
+        ...systemObjectResult.unresolvedRefs,
+        ...literalObjectResult.unresolvedRefs,
+        ...verbCallResult.unresolvedRefs,
+        ...rootVerbCallResult.unresolvedRefs
+      ],
+      unresolvedVerbCallFindings: await buildUnresolvedVerbCallFindings([...verbCallResult.unresolvedRefs, ...rootVerbCallResult.unresolvedRefs], sourceLines),
+      unresolvedPropertyAccessFindings: propertyResult.unresolvedPropertyAccessFindings,
+      localVariableStates: flowAnalysis.states,
+      inferredReceiverCandidates
+    });
+  }
+
+  const graphManifest = manifest ?? await loadGraphManifest(options.graphDir);
   await writeFile(join(options.outputDir, "edges", "stats.json"), `${JSON.stringify(stats, null, 2)}\n`, "utf8");
 
   options.onProgress?.({ phase: "write_manifest", message: "Writing resolver manifest" });
@@ -273,10 +313,11 @@ function variableKey(sourceVerbId: string, variable: string): string {
   return `${sourceVerbId}\t${variable.toLowerCase()}`;
 }
 
-function buildObjectMap(objects: ExtractedObjectRecord[]): Map<ObjectRef, ExtractedObjectRecord> {
+async function buildObjectMap(dir: string): Promise<Map<ObjectRef, ExtractedObjectRecord>> {
   const map = new Map<ObjectRef, ExtractedObjectRecord>();
-  for (const object of objects) {
-    map.set(object.id, object);
+  for await (const object of streamJsonl<ExtractedObjectRecord>(join(dir, "objects.jsonl"))) {
+    const { id, objectId, kind, parents, children, owner, location, contents, recycled } = object;
+    map.set(id, { id, objectId, kind, parents, children, owner, location, contents, recycled });
   }
   return map;
 }
@@ -327,30 +368,18 @@ async function loadRelevantPropertyValues(
 
   const rows: ExtractedPropertyValueRecord[] = [];
   const path = join(extractDir, "property_values.jsonl");
-  const input = createReadStream(path, { encoding: "utf8" });
-  const lines = createInterface({ input, crlfDelay: Infinity });
-  let lineNumber = 0;
-  try {
-    for await (const line of lines) {
-      lineNumber += 1;
-      if (!line.trim()) continue;
-      let row: ExtractedPropertyValueRecord;
-      try {
-        row = JSON.parse(line) as ExtractedPropertyValueRecord;
-      } catch (cause) {
-        throw new Error(`Invalid JSONL in ${path} at line ${lineNumber}: ${cause instanceof Error ? cause.message : String(cause)}`);
-      }
-      if (!row.name || !relevantNames.has(row.name.toLowerCase())) continue;
-      if (row.value.type === "object" || row.value.type === "list") rows.push(row);
-    }
-  } finally {
-    lines.close();
-    input.destroy();
+  for await (const row of streamJsonl<ExtractedPropertyValueRecord>(path)) {
+    if (isReferenceProperty(row) && relevantNames.has(row.name.toLowerCase())) rows.push(row);
   }
   return rows;
 }
 
-function propertyValueKey(object: string, property: string): string {
+export function isReferenceProperty(row: ExtractedPropertyValueRecord): row is ExtractedPropertyValueRecord & { name: string } {
+  return Boolean(row.name && !BUILT_IN_PROPERTIES.has(row.name.toLowerCase()) &&
+    (row.value.type === "object" || row.value.type === "list"));
+}
+
+export function propertyValueKey(object: string, property: string): string {
   return `${object}\t${property.toLowerCase()}`;
 }
 
@@ -379,7 +408,7 @@ function buildObjectFlowBindingIndex(
   propertyAccessTextIndex: Map<string, PropertyAccessInput[]>,
   coreBySymbol: Map<string, CoreCandidateRecord>,
   objectMap: Map<ObjectRef, ExtractedObjectRecord>,
-  propertyValueIndex: Map<string, ExtractedPropertyValueRecord>,
+  propertyValueIndex: PropertyLookup,
   localBindingIndex: Map<string, LocalBindingInput[]>,
   destructuringBindingIndex: Map<string, DestructuringBindingInput[]>,
   loopBindingIndex: Map<string, LoopBindingInput[]>
@@ -425,7 +454,7 @@ function buildLoopObjectBindingIndex(
   propertyAccessTextIndex: Map<string, PropertyAccessInput[]>,
   coreBySymbol: Map<string, CoreCandidateRecord>,
   objectMap: Map<ObjectRef, ExtractedObjectRecord>,
-  propertyValueIndex: Map<string, ExtractedPropertyValueRecord>,
+  propertyValueIndex: PropertyLookup,
   localBindingIndex: Map<string, LocalBindingInput[]>,
   destructuringBindingIndex: Map<string, DestructuringBindingInput[]>,
   loopBindingIndex: Map<string, LoopBindingInput[]>,
@@ -1237,9 +1266,9 @@ async function resolveVerbCallCandidates(
   loopObjectBindingIndex: Map<string, ObjectFlowBinding[]>,
   flowAnalysis: LocalFlowAnalysis,
   branchGuards: BranchGuardInput[],
-  sourceLines: SourceLineCache
-): Promise<Pick<ResolvedEdges, "verbCallCandidateEdges" | "guardedVerbCallEdges" | "unresolvedRefs"> & { staticVerbCallsiteCount: number }> {
-  const verbCallCandidateEdges: VerbCallCandidateEdge[] = [];
+  sourceLines: SourceLineCache,
+  emit: (edge: VerbCallCandidateEdge) => Promise<void>
+): Promise<Pick<ResolvedEdges, "guardedVerbCallEdges" | "unresolvedRefs"> & { staticVerbCallsiteCount: number }> {
   const guardedVerbCallEdges: GuardedVerbCallEdge[] = [];
   const unresolvedRefs: UnresolvedRef[] = [];
   const hasVerbGuards = branchGuards.filter(isHasVerbGuard);
@@ -1282,9 +1311,36 @@ async function resolveVerbCallCandidates(
     }
     staticVerbCallsiteCount += 1;
 
-    const candidateResults = receiverObjects.objects.map((object) => ({ object, result: findMatchingVerbs(verbIndex, objectMap, object, callsite.selector!) }));
-    const matches = candidateResults.flatMap(({ result }) => result.matches);
-    if (matches.length === 0) {
+    let matched = false;
+    let cycleDetected = false;
+    for (const object of receiverObjects.objects) {
+      const result = findMatchingVerbs(verbIndex, objectMap, object, callsite.selector);
+      cycleDetected ||= result.cycleDetected;
+      for (const candidate of result.matches) {
+        matched = true;
+        await emit({
+          kind: "verb_call_candidate_edge",
+          sourceVerbId: callsite.sourceVerbId,
+          sourceObject: callsite.sourceObject,
+          sourcePath: callsite.sourcePath,
+          line: callsite.line,
+          column: callsite.column,
+          sourceVerbName: sourceVerbNameFor(sourceVerbNames, callsite.sourceVerbId),
+          receiverKind: callsite.receiverKind,
+          receiverRaw: callsite.receiverRaw,
+          receiverObject: candidate.inheritancePath[0]!,
+          selector: callsite.selector,
+          targetObject: candidate.definedOn,
+          definedOn: candidate.definedOn,
+          inheritanceDepth: candidate.inheritanceDepth,
+          inheritancePath: candidate.inheritancePath,
+          targetVerbId: candidate.verb.id,
+          resolutionKind: detectVerbCallResolutionKind(callsite.receiverKind, candidate.inheritanceDepth),
+          confidence: "candidate"
+        });
+      }
+    }
+    if (!matched) {
       const guarded = guardedVerbCallEdge(
         callsite,
         hasVerbGuards,
@@ -1298,7 +1354,7 @@ async function resolveVerbCallCandidates(
       unresolvedRefs.push(
         unresolvedVerbCall(
           callsite,
-          candidateResults.some(({ result }) => result.cycleDetected)
+          cycleDetected
             ? "ancestor_cycle"
             : noMatchingVerbReason(receiverObjects.resolutionKind),
           sourceVerbNames,
@@ -1308,32 +1364,9 @@ async function resolveVerbCallCandidates(
       );
       continue;
     }
-
-    for (const candidate of matches) {
-      verbCallCandidateEdges.push({
-        kind: "verb_call_candidate_edge",
-        sourceVerbId: callsite.sourceVerbId,
-        sourceObject: callsite.sourceObject,
-        sourcePath: callsite.sourcePath,
-        line: callsite.line,
-        column: callsite.column,
-        sourceVerbName: sourceVerbNameFor(sourceVerbNames, callsite.sourceVerbId),
-        receiverKind: callsite.receiverKind,
-        receiverRaw: callsite.receiverRaw,
-        receiverObject: candidate.inheritancePath[0]!,
-        selector: callsite.selector,
-        targetObject: candidate.definedOn,
-        definedOn: candidate.definedOn,
-        inheritanceDepth: candidate.inheritanceDepth,
-        inheritancePath: candidate.inheritancePath,
-        targetVerbId: candidate.verb.id,
-        resolutionKind: detectVerbCallResolutionKind(callsite.receiverKind, candidate.inheritanceDepth),
-        confidence: "candidate"
-      });
-    }
   }
 
-  return { verbCallCandidateEdges, guardedVerbCallEdges, unresolvedRefs, staticVerbCallsiteCount };
+  return { guardedVerbCallEdges, unresolvedRefs, staticVerbCallsiteCount };
 }
 
 function resolveRootVerbFunctionCalls(
@@ -1410,7 +1443,7 @@ async function resolvePropertyAccesses(
   objectMap: Map<ObjectRef, ExtractedObjectRecord>,
   propertyIndex: Map<string, ExtractedPropertyDefinitionRecord[]>,
   verbById: Map<string, ExtractedVerbRecord>,
-  propertyValueIndex: Map<string, ExtractedPropertyValueRecord>,
+  propertyValueIndex: PropertyLookup,
   propertyAccessTextIndex: Map<string, PropertyAccessInput[]>,
   sourceVerbNames: Map<string, string>,
   localBindingIndex: Map<string, LocalBindingInput[]>,
@@ -1420,11 +1453,11 @@ async function resolvePropertyAccesses(
   loopObjectBindingIndex: Map<string, ObjectFlowBinding[]>,
   flowAnalysis: LocalFlowAnalysis,
   branchGuards: BranchGuardInput[],
-  sourceLines: SourceLineCache
+  sourceLines: SourceLineCache,
+  emit: (edge: PropertyCandidateEdge) => Promise<void>
 ): Promise<
-  Pick<ResolvedEdges, "propertyCandidateEdges" | "guardedPropertyAccessEdges" | "unresolvedPropertyAccessFindings"> & { staticPropertyAccessCount: number }
+  Pick<ResolvedEdges, "guardedPropertyAccessEdges" | "unresolvedPropertyAccessFindings"> & { staticPropertyAccessCount: number }
 > {
-  const propertyCandidateEdges: PropertyCandidateEdge[] = [];
   const guardedPropertyAccessEdges: GuardedPropertyAccessEdge[] = [];
   const unresolvedPropertyAccessFindings: UnresolvedPropertyAccessFinding[] = [];
   const hasPropertyGuards = branchGuards.filter(isHasPropertyGuard);
@@ -1436,7 +1469,7 @@ async function resolvePropertyAccesses(
     if (access.propertyKind !== "static" || !access.property) {
       const aliasResolution = resolveThisVerbAliasPropertyAccess(access, verbById, objectMap, propertyIndex, sourceVerbNames, sourceLines);
       if (aliasResolution) {
-        propertyCandidateEdges.push(...aliasResolution.propertyCandidateEdges);
+        for (const edge of aliasResolution.propertyCandidateEdges) await emit(edge);
         if (aliasResolution.unresolvedPropertyAccessFinding) unresolvedPropertyAccessFindings.push(await aliasResolution.unresolvedPropertyAccessFinding);
         continue;
       }
@@ -1453,7 +1486,7 @@ async function resolvePropertyAccesses(
         loopObjectBindingIndex
       );
       if (loopResolution) {
-        propertyCandidateEdges.push(...loopResolution.propertyCandidateEdges);
+        for (const edge of loopResolution.propertyCandidateEdges) await emit(edge);
         continue;
       }
       unresolvedPropertyAccessFindings.push(await unresolvedPropertyAccess(access, "dynamic_property", sourceVerbNames, sourceLines));
@@ -1520,7 +1553,7 @@ async function resolvePropertyAccesses(
 
     if (BUILT_IN_PROPERTIES.has(access.property.toLowerCase())) {
       for (const receiverObject of receiverObjects.objects) {
-        propertyCandidateEdges.push({
+        await emit({
           kind: "property_candidate_edge",
           sourceVerbId: access.sourceVerbId,
           sourceVerbName: sourceVerbNameFor(sourceVerbNames, access.sourceVerbId),
@@ -1545,9 +1578,41 @@ async function resolvePropertyAccesses(
       continue;
     }
 
-    const candidateResults = receiverObjects.objects.map((object) => ({ object, result: findMatchingProperties(propertyIndex, objectMap, object, access.property!) }));
-    const matches = candidateResults.flatMap(({ result }) => result.matches);
-    if (matches.length === 0) {
+    let matched = false;
+    let cycleDetected = false;
+    for (const object of receiverObjects.objects) {
+      const result = findMatchingProperties(propertyIndex, objectMap, object, access.property);
+      cycleDetected ||= result.cycleDetected;
+      for (const candidate of result.matches) {
+        matched = true;
+        await emit({
+          kind: "property_candidate_edge",
+          sourceVerbId: access.sourceVerbId,
+          sourceVerbName: sourceVerbNameFor(sourceVerbNames, access.sourceVerbId),
+          sourceObject: access.sourceObject,
+          sourcePath: access.sourcePath,
+          line: access.line,
+          column: access.column,
+          accessKind: access.accessKind,
+          receiverKind: access.receiverKind,
+          receiverRaw: access.receiverRaw,
+          receiverObject: candidate.inheritancePath[0]!,
+          property: access.property,
+          targetObject: candidate.definedOn,
+          definedOn: candidate.definedOn,
+          inheritanceDepth: candidate.inheritanceDepth,
+          inheritancePath: candidate.inheritancePath,
+          propertyId: candidate.property.id,
+          definitionIndex: candidate.property.definitionIndex,
+          resolutionKind:
+            access.receiverKind === "property_access"
+              ? "chained_property_receiver"
+              : detectPropertyResolutionKind(access.receiverKind, candidate.inheritanceDepth),
+          confidence: "candidate"
+        });
+      }
+    }
+    if (!matched) {
       const guarded = guardedPropertyAccessEdge(
         access,
         hasPropertyGuards,
@@ -1571,7 +1636,7 @@ async function resolvePropertyAccesses(
       unresolvedPropertyAccessFindings.push(
         await unresolvedPropertyAccess(
           access,
-          candidateResults.some(({ result }) => result.cycleDetected)
+          cycleDetected
             ? "ancestor_cycle"
             : noMatchingPropertyReason(receiverObjects.resolutionKind),
           sourceVerbNames,
@@ -1581,37 +1646,9 @@ async function resolvePropertyAccesses(
       );
       continue;
     }
-
-    for (const candidate of matches) {
-      propertyCandidateEdges.push({
-        kind: "property_candidate_edge",
-        sourceVerbId: access.sourceVerbId,
-        sourceVerbName: sourceVerbNameFor(sourceVerbNames, access.sourceVerbId),
-        sourceObject: access.sourceObject,
-        sourcePath: access.sourcePath,
-        line: access.line,
-        column: access.column,
-        accessKind: access.accessKind,
-        receiverKind: access.receiverKind,
-        receiverRaw: access.receiverRaw,
-        receiverObject: candidate.inheritancePath[0]!,
-        property: access.property,
-        targetObject: candidate.definedOn,
-        definedOn: candidate.definedOn,
-        inheritanceDepth: candidate.inheritanceDepth,
-        inheritancePath: candidate.inheritancePath,
-        propertyId: candidate.property.id,
-        definitionIndex: candidate.property.definitionIndex,
-        resolutionKind:
-          access.receiverKind === "property_access"
-            ? "chained_property_receiver"
-            : detectPropertyResolutionKind(access.receiverKind, candidate.inheritanceDepth),
-        confidence: "candidate"
-      });
-    }
   }
 
-  return { propertyCandidateEdges, guardedPropertyAccessEdges, unresolvedPropertyAccessFindings, staticPropertyAccessCount };
+  return { guardedPropertyAccessEdges, unresolvedPropertyAccessFindings, staticPropertyAccessCount };
 }
 
 function resolveThisVerbAliasPropertyAccess(
@@ -1863,7 +1900,7 @@ function resolvePropertyReceiverObject(
   access: PropertyAccessInput,
   coreBySymbol: Map<string, CoreCandidateRecord>,
   objectMap: Map<ObjectRef, ExtractedObjectRecord>,
-  propertyValueIndex: Map<string, ExtractedPropertyValueRecord>,
+  propertyValueIndex: PropertyLookup,
   propertyAccessTextIndex: Map<string, PropertyAccessInput[]>,
   localBindingIndex: Map<string, LocalBindingInput[]>,
   destructuringBindingIndex: Map<string, DestructuringBindingInput[]>,
@@ -1950,7 +1987,7 @@ function resolvePropertyReceiverObjects(
   access: PropertyAccessInput,
   coreBySymbol: Map<string, CoreCandidateRecord>,
   objectMap: Map<ObjectRef, ExtractedObjectRecord>,
-  propertyValueIndex: Map<string, ExtractedPropertyValueRecord>,
+  propertyValueIndex: PropertyLookup,
   propertyAccessTextIndex: Map<string, PropertyAccessInput[]>,
   localBindingIndex: Map<string, LocalBindingInput[]>,
   destructuringBindingIndex: Map<string, DestructuringBindingInput[]>,
@@ -2004,7 +2041,7 @@ function resolveObjectValuedProperty(
   object: ObjectRef,
   property: string,
   objectMap: Map<ObjectRef, ExtractedObjectRecord>,
-  propertyValueIndex: Map<string, ExtractedPropertyValueRecord>
+  propertyValueIndex: PropertyLookup
 ): ObjectRef[] {
   const lower = property.toLowerCase();
   const objectRecord = objectMap.get(object);
@@ -2021,7 +2058,7 @@ function resolveObjectListValuedProperty(
   object: ObjectRef,
   property: string,
   objectMap: Map<ObjectRef, ExtractedObjectRecord>,
-  propertyValueIndex: Map<string, ExtractedPropertyValueRecord>
+  propertyValueIndex: PropertyLookup
 ): ObjectRef[] {
   const lower = property.toLowerCase();
   const objectRecord = objectMap.get(object);
@@ -2698,7 +2735,7 @@ class SourceLineCache {
   }
 }
 
-async function writeEdges(outputDir: string, pretty: boolean, edges: ResolvedEdges): Promise<void> {
+function createEdgeWriters(outputDir: string, pretty: boolean) {
   const edgesDir = join(outputDir, "edges");
   const findingsDir = join(outputDir, "findings");
   const flowDir = join(outputDir, "flow");
@@ -2718,35 +2755,36 @@ async function writeEdges(outputDir: string, pretty: boolean, edges: ResolvedEdg
     join(findingsDir, "unresolved_property_accesses.jsonl"),
     pretty
   );
-  try {
-    for (const edge of edges.systemObjectEdges) await systemObjectWriter.write(edge);
-    for (const edge of edges.rootPropertyEdges) await rootPropertyWriter.write(edge);
-    for (const edge of edges.rootVerbCallEdges) await rootVerbCallWriter.write(edge);
-    for (const edge of edges.literalObjectEdges) await literalObjectWriter.write(edge);
-    for (const edge of edges.verbCallCandidateEdges) await verbCallCandidateWriter.write(edge);
-    for (const edge of edges.propertyCandidateEdges) await propertyCandidateWriter.write(edge);
-    for (const edge of edges.guardedPropertyAccessEdges) await guardedPropertyAccessWriter.write(edge);
-    for (const edge of edges.guardedVerbCallEdges) await guardedVerbCallWriter.write(edge);
-    for (const edge of edges.unresolvedRefs) await unresolvedWriter.write(edge);
-    for (const state of edges.localVariableStates) await localVariableStateWriter.write(state);
-    for (const candidate of edges.inferredReceiverCandidates) await inferredReceiverCandidateWriter.write(candidate);
-    for (const finding of edges.unresolvedVerbCallFindings) await unresolvedVerbCallWriter.write(finding);
-    for (const finding of edges.unresolvedPropertyAccessFindings) await unresolvedPropertyAccessWriter.write(finding);
-  } finally {
-    await Promise.all([
-      systemObjectWriter.close(),
-      rootPropertyWriter.close(),
-      rootVerbCallWriter.close(),
-      literalObjectWriter.close(),
-      verbCallCandidateWriter.close(),
-      propertyCandidateWriter.close(),
-      guardedPropertyAccessWriter.close(),
-      guardedVerbCallWriter.close(),
-      unresolvedWriter.close(),
-      localVariableStateWriter.close(),
-      inferredReceiverCandidateWriter.close(),
-      unresolvedVerbCallWriter.close(),
-      unresolvedPropertyAccessWriter.close()
-    ]);
-  }
+  return {
+    systemObjectWriter,
+    rootPropertyWriter,
+    rootVerbCallWriter,
+    literalObjectWriter,
+    verbCallCandidateWriter,
+    propertyCandidateWriter,
+    guardedPropertyAccessWriter,
+    guardedVerbCallWriter,
+    unresolvedWriter,
+    localVariableStateWriter,
+    inferredReceiverCandidateWriter,
+    unresolvedVerbCallWriter,
+    unresolvedPropertyAccessWriter
+  };
+}
+
+async function writeEdges(
+  writers: ReturnType<typeof createEdgeWriters>,
+  edges: Omit<ResolvedEdges, "verbCallCandidateEdges" | "propertyCandidateEdges">
+): Promise<void> {
+  for (const edge of edges.systemObjectEdges) await writers.systemObjectWriter.write(edge);
+  for (const edge of edges.rootPropertyEdges) await writers.rootPropertyWriter.write(edge);
+  for (const edge of edges.rootVerbCallEdges) await writers.rootVerbCallWriter.write(edge);
+  for (const edge of edges.literalObjectEdges) await writers.literalObjectWriter.write(edge);
+  for (const edge of edges.guardedPropertyAccessEdges) await writers.guardedPropertyAccessWriter.write(edge);
+  for (const edge of edges.guardedVerbCallEdges) await writers.guardedVerbCallWriter.write(edge);
+  for (const edge of edges.unresolvedRefs) await writers.unresolvedWriter.write(edge);
+  for (const state of edges.localVariableStates) await writers.localVariableStateWriter.write(state);
+  for (const candidate of edges.inferredReceiverCandidates) await writers.inferredReceiverCandidateWriter.write(candidate);
+  for (const finding of edges.unresolvedVerbCallFindings) await writers.unresolvedVerbCallWriter.write(finding);
+  for (const finding of edges.unresolvedPropertyAccessFindings) await writers.unresolvedPropertyAccessWriter.write(finding);
 }

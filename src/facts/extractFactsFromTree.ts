@@ -1,5 +1,6 @@
 import type {
   BranchGuardFact,
+  ControlFlowKind,
   SourceMetadata,
   ExtractedFacts,
   InlineErrorContext,
@@ -16,9 +17,11 @@ import { classifyReferenceContext } from "./context.js";
 import { detectAccessKind } from "./detectAccessKind.js";
 import { locationOf, nodeText } from "./nodeText.js";
 
-export function extractFactsFromTree(tree: MooTree, source: string, meta: SourceMetadata): ExtractedFacts {
+type ReportCounts = { verbMetricCount: number; stringLiteralCount: number; identifierRefCount: number; commentCount: number };
+
+export function extractFactsFromTree(tree: MooTree, source: string, meta: SourceMetadata, countsOnly?: ReportCounts): ExtractedFacts {
   const facts: ExtractedFacts = {
-    verbMetrics: [verbMetricFact(tree.rootNode, source, meta)],
+    verbMetrics: countsOnly ? [] : [verbMetricFact(tree.rootNode, source, meta)],
     identifierRefs: [],
     stringLiterals: [],
     callsites: [],
@@ -35,17 +38,19 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
     parseErrors: []
   };
 
-  walk(tree.rootNode, (node) => {
-    const controlFlow = controlFlowContext(node);
+  if (countsOnly) countsOnly.verbMetricCount++;
+  walkWithFlow(tree.rootNode, (node, controlFlow, parent) => {
     if (node.type === "ERROR") {
       facts.parseErrors.push(parseErrorFact(node, source, meta, "Tree contains ERROR node"));
       return;
     }
-    if (node.type === "identifier" && isIdentifierRead(node)) {
-      facts.identifierRefs.push(identifierRefFact(node, source, meta, controlFlow));
+    if (node.type === "identifier" && isIdentifierRead(node, parent)) {
+      if (countsOnly) countsOnly.identifierRefCount++;
+      else facts.identifierRefs.push(identifierRefFact(node, source, meta, controlFlow));
     }
     if (isStringLiteralNode(node)) {
-      facts.stringLiterals.push(stringLiteralFact(node, source, meta, controlFlow));
+      if (countsOnly) countsOnly.stringLiteralCount++;
+      else facts.stringLiterals.push(stringLiteralFact(node, source, meta, controlFlow));
     }
     if (node.type === "verb_call") {
       const receiver = node.childForFieldName("receiver");
@@ -195,7 +200,7 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
               kind: "branch_guard",
               ...meta,
               ...locationOf(guard.node),
-              ...controlFlowContext(node),
+              ...controlFlow,
               guardKind: "has_property",
               guardPolarity: "positive",
               guardScope: "conditional_expression",
@@ -215,7 +220,7 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
               kind: "branch_guard",
               ...meta,
               ...locationOf(guard.node),
-              ...controlFlowContext(node),
+              ...controlFlow,
               guardKind: guard.guardKind,
               guardPolarity: "positive",
               guardScope: "conditional_expression",
@@ -237,7 +242,7 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
                 guard,
                 {
                   ...locationOf(guard.node),
-                  ...controlFlowContext(node),
+                  ...controlFlow,
                   guardedLine: access.startPosition.row,
                   guardedColumn: access.startPosition.column
                 },
@@ -253,7 +258,7 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
     } else if (node.type === "if_statement" || node.type === "elseif_clause") {
       const condition = node.childForFieldName("condition");
       if (condition) {
-        const guardControlFlow = branchGuardControlFlowContext(node);
+        const guardControlFlow = branchGuardControlFlowContext(node, controlFlow);
         for (const guard of positiveIsaGuards(condition, source)) {
           facts.branchGuards.push({
             kind: "branch_guard",
@@ -337,7 +342,7 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
               ...meta,
               line: terminalReturn.endPosition.row,
               column: terminalReturn.endPosition.column,
-              ...branchGuardControlFlowContext(node),
+              ...branchGuardControlFlowContext(node, controlFlow),
               guardKind: "isa",
               guardPolarity: "negative",
               guardScope: "sibling_continuation",
@@ -355,7 +360,7 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
               ...meta,
               line: node.endPosition.row,
               column: node.endPosition.column,
-              ...postIfContinuationControlFlowContext(node),
+              ...controlFlow,
               guardKind: "isa",
               guardPolarity: "negative",
               guardScope: "post_continuation",
@@ -377,7 +382,7 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
                 {
                   line: terminalReturn.endPosition.row,
                   column: terminalReturn.endPosition.column,
-                  ...branchGuardControlFlowContext(node)
+                  ...branchGuardControlFlowContext(node, controlFlow)
                 },
                 "negative",
                 "sibling_continuation",
@@ -393,7 +398,7 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
                 {
                   line: node.endPosition.row,
                   column: node.endPosition.column,
-                  ...postIfContinuationControlFlowContext(node)
+                  ...controlFlow
                 },
                 "negative",
                 "post_continuation",
@@ -411,7 +416,7 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
                 {
                   line: terminalReturn.endPosition.row,
                   column: terminalReturn.endPosition.column,
-                  ...branchGuardControlFlowContext(node)
+                  ...branchGuardControlFlowContext(node, controlFlow)
                 },
                 "negative",
                 "sibling_continuation",
@@ -427,7 +432,7 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
                 {
                   line: node.endPosition.row,
                   column: node.endPosition.column,
-                  ...postIfContinuationControlFlowContext(node)
+                  ...controlFlow
                 },
                 "negative",
                 "post_continuation",
@@ -445,7 +450,7 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
                 {
                   line: terminalReturn.endPosition.row,
                   column: terminalReturn.endPosition.column,
-                  ...branchGuardControlFlowContext(node)
+                  ...branchGuardControlFlowContext(node, controlFlow)
                 },
                 "negative",
                 "sibling_continuation",
@@ -461,7 +466,7 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
                 {
                   line: node.endPosition.row,
                   column: node.endPosition.column,
-                  ...postIfContinuationControlFlowContext(node)
+                  ...controlFlow
                 },
                 "negative",
                 "post_continuation",
@@ -480,7 +485,7 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
                   {
                     line: terminalReturn.endPosition.row,
                     column: terminalReturn.endPosition.column,
-                    ...branchGuardControlFlowContext(node)
+                    ...branchGuardControlFlowContext(node, controlFlow)
                   },
                   "positive",
                   "sibling_continuation",
@@ -496,7 +501,7 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
                   {
                     line: node.endPosition.row,
                     column: node.endPosition.column,
-                    ...postIfContinuationControlFlowContext(node)
+                    ...controlFlow
                   },
                   "positive",
                   "post_continuation",
@@ -510,80 +515,50 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
         }
       }
     } else if (node.type === "comment") {
-      facts.comments.push({ kind: "comment", ...meta, ...locationOf(node), ...controlFlow, text: nodeText(source, node) });
+      if (countsOnly) countsOnly.commentCount++;
+      else facts.comments.push({ kind: "comment", ...meta, ...locationOf(node), ...controlFlow, text: nodeText(source, node) });
     }
   });
 
   return facts;
 }
 
-function controlFlowContext(node: MooSyntaxNode): {
-  controlFlowKind: "top_level" | "branch" | "loop" | "branch_loop";
+interface FlowContext {
+  controlFlowKind: ControlFlowKind;
   controlFlowDepth: number;
   controlFlowPath?: string[];
-} {
-  const path: string[] = [];
-  let hasBranch = false;
-  let hasLoop = false;
-  let current = node.parent;
-  while (current) {
-    if (isBranchNode(current) || isLoopNode(current)) {
-      if (isBranchNode(current)) hasBranch = true;
-      if (isLoopNode(current)) hasLoop = true;
-      path.unshift(`${current.type}@${current.startPosition.row}:${current.startPosition.column}-${current.endPosition.row}:${current.endPosition.column}`);
-    }
-    current = current.parent;
-  }
-  return {
-    controlFlowKind: hasBranch && hasLoop ? "branch_loop" : hasBranch ? "branch" : hasLoop ? "loop" : "top_level",
-    controlFlowDepth: path.length,
-    ...(path.length > 0 ? { controlFlowPath: path } : {})
-  };
 }
 
-function branchGuardControlFlowContext(node: MooSyntaxNode): {
+// Reuse the ancestor path while descending. Each branch or loop gets its own path.
+function walkWithFlow(
+  node: MooSyntaxNode,
+  visit: (node: MooSyntaxNode, context: FlowContext, parent?: MooSyntaxNode) => void,
+  context: FlowContext = { controlFlowKind: "top_level", controlFlowDepth: 0 },
+  parent?: MooSyntaxNode
+): void {
+  visit(node, context, parent);
+  let childContext = context;
+  if (isBranchNode(node) || isLoopNode(node)) {
+    const kind = isBranchNode(node) ? "branch" : "loop";
+    childContext = {
+      controlFlowKind: context.controlFlowKind === "top_level" || context.controlFlowKind === kind ? kind : "branch_loop",
+      controlFlowDepth: context.controlFlowDepth + 1,
+      controlFlowPath: [...(context.controlFlowPath ?? []), controlFlowSegment(node)]
+    };
+  }
+  for (const child of node.namedChildren) walkWithFlow(child, visit, childContext, node);
+}
+
+function branchGuardControlFlowContext(node: MooSyntaxNode, parent: FlowContext): {
   controlFlowKind: "branch" | "branch_loop";
   controlFlowDepth: number;
   controlFlowPath: string[];
 } {
-  const parent = controlFlowContext(node);
   const path = [...(parent.controlFlowPath ?? []), controlFlowSegment(node)];
   return {
     controlFlowKind: parent.controlFlowKind === "loop" || parent.controlFlowKind === "branch_loop" ? "branch_loop" : "branch",
     controlFlowDepth: path.length,
     controlFlowPath: path
-  };
-}
-
-function postIfContinuationControlFlowContext(node: MooSyntaxNode): {
-  controlFlowKind: "top_level" | "branch" | "loop" | "branch_loop";
-  controlFlowDepth: number;
-  controlFlowPath?: string[];
-} {
-  return controlFlowContextForAncestors(node.parent);
-}
-
-function controlFlowContextForAncestors(start: MooSyntaxNode | null): {
-  controlFlowKind: "top_level" | "branch" | "loop" | "branch_loop";
-  controlFlowDepth: number;
-  controlFlowPath?: string[];
-} {
-  const path: string[] = [];
-  let hasBranch = false;
-  let hasLoop = false;
-  let current = start;
-  while (current) {
-    if (isBranchNode(current) || isLoopNode(current)) {
-      if (isBranchNode(current)) hasBranch = true;
-      if (isLoopNode(current)) hasLoop = true;
-      path.unshift(controlFlowSegment(current));
-    }
-    current = current.parent;
-  }
-  return {
-    controlFlowKind: hasBranch && hasLoop ? "branch_loop" : hasBranch ? "branch" : hasLoop ? "loop" : "top_level",
-    controlFlowDepth: path.length,
-    ...(path.length > 0 ? { controlFlowPath: path } : {})
   };
 }
 
@@ -1226,8 +1201,7 @@ function identifierRefFact(
   };
 }
 
-function isIdentifierRead(node: MooSyntaxNode): boolean {
-  const parent = node.parent;
+function isIdentifierRead(node: MooSyntaxNode, parent?: MooSyntaxNode): boolean {
   if (!parent) return true;
   if ((parent.type === "assignment_statement" || parent.type === "assignment_expression") && parent.childForFieldName("left")?.id === node.id) {
     return false;
@@ -1282,7 +1256,7 @@ function verbMetricFact(root: MooSyntaxNode, source: string, meta: SourceMetadat
     maxControlFlowDepth: 0
   };
 
-  walk(root, (node) => {
+  walkWithFlow(root, (node, flow) => {
     if (isStatementNode(node)) metrics.statementCount += 1;
     if (isComplexityBranchNode(node)) metrics.branchCount += 1;
     if (isLoopNode(node)) metrics.loopCount += 1;
@@ -1290,7 +1264,7 @@ function verbMetricFact(root: MooSyntaxNode, source: string, meta: SourceMetadat
     if (isTryNode(node)) metrics.tryCount += 1;
     if (node.type === "inline_error_expression") metrics.inlineErrorCount += 1;
     if (node.type === "binary_expression") metrics.logicalOperatorCount += logicalOperatorCount(node, source);
-    metrics.maxControlFlowDepth = Math.max(metrics.maxControlFlowDepth, controlFlowContext(node).controlFlowDepth);
+    metrics.maxControlFlowDepth = Math.max(metrics.maxControlFlowDepth, flow.controlFlowDepth);
   });
 
   return {

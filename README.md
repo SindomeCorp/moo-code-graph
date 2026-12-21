@@ -167,9 +167,15 @@ All POST routes require `target`. Use `limit` from 1 to 100 (default 25), zero-b
 
 Follow `next_offset` until null, passing the previous `snapshot.exported_at` as `exported_at` on each subsequent page. A changed export or ambiguous target returns HTTP 409. Restart pagination after a refresh. Check `snapshot.checkpoint_mtime` for freshness. A fresh export may come from an old checkpoint.
 
+### What a refresh keeps
+
+`sqlite refresh` selects the extractor's `references` mode automatically. It retains property definitions, root symbol mappings, direct object values and list references used for chained lookups and loops. A temporary SQLite index supports property lookups during resolution. Scalar property payloads, cleared slots and nested collection contents are omitted from this extract. The published database keeps its existing schema, including verb source, raw sites, resolution evidence and candidate edges. It has no table of raw property values.
+
+The indexer resolves one verb at a time and streams candidate edges. A loop over a large collection can produce many rows for just a few target verbs because each receiver and its inheritance path remain available. Report-only facts are counted without writing their full records. Use the normal full extraction and report workflow for value inspection and standalone report artifacts. The extractor's `none` mode omits root mappings and cannot provide equivalent resolution.
+
 ### Scheduled refresh
 
-`sqlite refresh` extracts and validates a completed checkpoint in a temporary directory, indexes the source, resolves references and publishes the SQLite file atomically. Allow workspace for the full extract beside the export. A changed input during extraction, fatal extractor error, parser error or failed build leaves the previous database available. Monitor stderr for diagnostics. No API restart is needed after a successful refresh.
+`sqlite refresh` extracts and validates a completed checkpoint in a temporary directory, indexes the source, resolves references and publishes the SQLite file atomically. Keep space beside the export for private temporary files and the replacement database while the previous snapshot is still live. A changed input during extraction, fatal extractor error, parser error or failed build leaves the previous database available. Monitor stderr for diagnostics. No API restart is needed after a successful refresh.
 
 Use one writer per output. This example checks every 15 minutes with Linux cron and `flock`. Adjust the absolute paths for the service account.
 
@@ -178,6 +184,20 @@ Use one writer per output. This example checks every 15 minutes with Linux cron 
 ```
 
 The command compares checkpoint modification times, skips an equal time and rejects older input. Use `--force` for a deliberate rollback, a checkpoint replacement with the same timestamp or a rebuild after upgrading the indexer. Point cron at the completed file, never an in-progress checkpoint.
+
+After upgrading the checkout, install its locked dependencies and verify a forced refresh on a known current checkpoint. Run the initial check separately from scheduled jobs, using the same lock. The existing key is reusable.
+
+```sh
+npm ci
+npm run build
+npm ls @sindomecorp/toaststunt-db-extractor
+flock -n /var/lib/moo-graph/refresh.lock node dist/cli.js sqlite refresh /srv/moo/current.db --out /var/lib/moo-graph/current.sqlite --force
+node dist/cli.js sqlite status /var/lib/moo-graph/current.sqlite
+```
+
+Confirm the refresh succeeded, the checkpoint timestamp is current and `snapshot.parse_errors` is zero. An earlier snapshot may still answer status queries after a failed refresh. For local capacity planning, prefix the refresh with `/usr/bin/time -v` and check elapsed time and maximum resident set size. Memory depends on checkpoint metadata, the largest verb and its candidate sets. Disk use also depends on how many receiver and inheritance paths are recorded.
+
+On a memory-constrained host, you can test a smaller V8 old generation for the refresh process alone. For example, replace `node dist/cli.js` in the refresh command with `node --max-old-space-size=256 dist/cli.js`. Measure the result with a representative checkpoint before scheduling. This setting limits one part of the JavaScript heap. Total resident memory also includes young objects, parser allocations, SQLite and other native buffers. Larger checkpoints may require a higher limit.
 
 ## Input
 

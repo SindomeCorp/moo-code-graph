@@ -1,7 +1,9 @@
 import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { extractToastStuntDb } from "@sindomecorp/toaststunt-db-extractor";
-import { indexMooCodeGraph, resolveMooCodeGraph, validateExtractDir } from "../index.js";
+import { resolveBatches } from "../resolve/resolveMooCodeGraph.js";
+import { withPropertyIndex } from "./propertyIndex.js";
+import { indexVerbs } from "../indexVerbs.js";
 import { exportSqlite } from "./exportSqlite.js";
 import { querySqlite } from "./query.js";
 
@@ -27,7 +29,9 @@ export async function refreshSqlite(checkpoint: string, outputPath: string, forc
   const graphDir = join(work, "graph");
   const resolvedDir = join(work, "resolved");
   try {
-    const extracted = await extractToastStuntDb({ inputPath: checkpoint, outputDir: extractDir, includeVerbCode: true, quiet: true });
+    const extracted = await extractToastStuntDb({
+      inputPath: checkpoint, outputDir: extractDir, includeVerbCode: true, propertyValueMode: "references", quiet: true
+    });
     if (extracted.stats.fatalErrorCount || !extracted.stats.objectCount) {
       throw new Error("Checkpoint extraction failed. Check the file format and completion status.");
     }
@@ -35,14 +39,16 @@ export async function refreshSqlite(checkpoint: string, outputPath: string, forc
     if (before.ino !== after.ino || before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
       throw new Error("Checkpoint changed during extraction. Retry after the checkpoint completes.");
     }
-    const validation = await validateExtractDir(extractDir);
-    if (!validation.valid) throw new Error(`Invalid checkpoint extract: ${JSON.stringify(validation.errors)}`);
-    const { stats } = await indexMooCodeGraph({ extractDir, outputDir: graphDir, quiet: true });
-    if (stats.parseErrorCount) {
-      const diagnostics = await readFile(join(graphDir, "code_facts", "parse_errors.jsonl"), "utf8");
-      throw new Error(`Graph refresh stopped because of parser errors.\n${diagnostics}`);
-    }
-    await resolveMooCodeGraph({ graphDir, extractDir, outputDir: resolvedDir, quiet: true });
+    await withPropertyIndex(work, extractDir, async lookup => {
+      await resolveBatches({ graphDir, extractDir, outputDir: resolvedDir, quiet: true }, lookup, async consume => {
+        const { stats } = await indexVerbs({ extractDir, outputDir: graphDir, quiet: true }, consume);
+        if (stats.parseErrorCount) {
+          const diagnostics = await readFile(join(graphDir, "code_facts", "parse_errors.jsonl"), "utf8");
+          throw new Error(`Graph refresh stopped because of parser errors.\n${diagnostics}`);
+        }
+      });
+    });
+    await rm(join(extractDir, "property_values.jsonl"));
     return await exportSqlite({ resolvedDir, outputPath, overwrite: true });
   } finally {
     await rm(work, { recursive: true, force: true });
