@@ -6,7 +6,7 @@ It consumes normalized output from `@sindomecorp/toaststunt-db-extractor`, parse
 
 This repo vendors `tree-sitter@0.25.0` with a build-only C++20 setting so plain `npm install` works under Node 24 while keeping the runtime API aligned with `tree-sitter-moo`.
 
-The indexer emits raw syntax facts. The optional resolver emits conservative candidate edges for receiver identities that are known from syntax or extractor metadata.
+The indexer emits raw syntax facts. The optional resolver emits conservative candidate edges for receiver identities that are known from syntax or extractor metadata. You can export these results to a standalone [SQLite database](#sqlite-export).
 
 ## From Zero to Web Report
 
@@ -63,9 +63,121 @@ tree-sitter-moo
 extract/latest/
   -> moo-code-graph
   -> raw code facts
+  -> resolved edges
+  -> optional SQLite export
 ```
 
-This package does not implement SQLite, Neo4j, MCP, Codex context generation, impact analysis, security reports, runtime trace ingestion, AI-based parsing, or `tree-sitter-graph`.
+## SQLite export
+
+Use Node.js 22.13+ with the built-in `node:sqlite` module. After `run-report`, point the exporter at the timestamped run's `resolved` directory. You can also use any matching set of `index` and `resolve` outputs.
+
+```bash
+node dist/cli.js export-sqlite "./reports/my-db/<run-id>/resolved" --out ./tmp/my-db.sqlite
+```
+
+Replace `<run-id>` with the timestamp directory name. The exporter reads the graph and extract paths from the resolver manifest. Relative paths use the original working directory. If the files moved, supply `--graph <dir>` and `--extract <dir>` together with the matching resolved directory. The library entry point is `exportSqlite({ resolvedDir, outputPath, graphDir?, extractDir?, overwrite?, onParseError? })`.
+
+The command streams JSONL into a private staging file beside the destination. It checks source hashes when available, row counts, foreign keys and database integrity before publishing. Use `--overwrite` to replace a previous graph export. Existing JSONL files and the `query` and `context` commands are unchanged. Parser diagnostics go to stderr even with `--quiet` and remain in the database. A nonzero parse error count means coverage is partial.
+
+**Keep exports private.** The database includes verb source, object names and resolver evidence. The exporter never reads `property_values.jsonl` or the checkpoint. Use trusted inputs and open published snapshots read-only.
+
+### SQLite layout
+
+Version 1 uses SQLite application ID `0x4d4f4f47` and `PRAGMA user_version = 1`. It accepts `raw-code-facts/v7` and `resolved-reference-edges/v5`.
+
+| Table | Contents |
+| --- | --- |
+| `snapshot` | Checkpoint and pipeline timestamps, schema versions, source statistics and imported counts. Check `checkpoint_mtime` for freshness. A snapshot ID such as `latest` can be reused. |
+| `objects`, `parents`, `core_candidates` | Object metadata, ordered parents and core symbols. Collection symbols have a null target. |
+| `verbs`, `verb_aliases`, `verb_sources` | Definitions, aliases including wildcards, relative paths, SHA-256 hashes and full source. |
+| `properties` | Definitions keyed by object and definition slot. Names may repeat. |
+| `sites` | Raw calls, function arguments, reads, writes and object references, including dynamic expressions and unresolved receivers. |
+| `call_edges`, `property_edges`, `object_edges` | Resolved candidates including root references, with indexes for forward and reverse lookups. |
+| `evidence` | Guards, unresolved references and findings, receiver inference, local variable states and parse diagnostics. The original record is stored in `detail` as JSON. |
+
+Verb indexes, lines and columns are zero-based. Add one to verb indexes and line numbers for MOO listings. Several calls can start at the same position. Group candidates by caller, position, receiver, selector and target when counting distinct calls. An absent edge cannot rule out a runtime call. Check raw sites and verify current source before editing.
+
+```sql
+SELECT DISTINCT source_verb_id, line + 1 AS moo_line, col, receiver_raw, selector, target_verb_id
+FROM call_edges
+WHERE target_verb_id = '#30:1'
+ORDER BY source_verb_id, moo_line, col;
+```
+
+## SQLite queries and remote API
+
+Use a dedicated export path for each MOO. A graph contains private source and metadata. Restrict the API key and the service account to trusted developers who may read the whole snapshot. Graph access is independent of MOO login permissions.
+
+### Local queries
+
+```sh
+node dist/cli.js sqlite status ./tmp/my-db.sqlite
+node dist/cli.js sqlite callers ./tmp/my-db.sqlite '$string_utils:trim' --include-source --include-unresolved
+node dist/cli.js sqlite dependencies ./tmp/my-db.sqlite '#20:0' --limit 10
+node dist/cli.js sqlite refs ./tmp/my-db.sqlite '$string_utils'
+```
+
+The same operations are available through `await querySqlite(path, operation, options)`. The database opens read-only per query. Numeric graph IDs use zero-based verb indexes. Named targets accept core symbols, verb aliases, MOO abbreviations, inherited definitions and WAIF names such as `#20::example_`. Supply a graph ID to disambiguate definitions. Result lines, columns and MOO slots are one-based. Quoting targets in the shell protects both `$` and `#`.
+
+### Start the service beside the MOO
+
+Use a completed, stable checkpoint. The following example assumes the service account can write a private directory at `/var/lib/moo-graph`. On Node 22 use 22.13 or later with `node:sqlite` enabled.
+
+```sh
+node dist/cli.js sqlite refresh /srv/moo/current.db --out /var/lib/moo-graph/current.sqlite
+node dist/cli.js keygen --out /var/lib/moo-graph/graph.key
+node dist/cli.js serve api /var/lib/moo-graph/current.sqlite --key-file /var/lib/moo-graph/graph.key
+```
+
+Generate the key once. The CLI writes 32 random bytes encoded as base64url to a new file with mode 0600 and refuses to replace it. It never prints the key. Alternatively set `MOO_CODE_GRAPH_API_KEY_FILE` or `MOO_CODE_GRAPH_API_KEY` in the service environment. Choose one key source. To rotate the shared key, generate a different file, provision it on both hosts and restart the API and MCP with the new key.
+
+The service listens at `127.0.0.1:8788`. Change the port with `--port`. For remote use, forward only this listener through an authenticated SSH tunnel or a TLS reverse proxy that preserves the Authorization header. Keep the existing web report UI private. It runs separately and has no graph API authentication. Keep credentials out of URLs and logs.
+
+For example, on the MCP host, use a private copy of the same key and run the following tunnel under supervision.
+
+```sh
+ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18788:127.0.0.1:8788 dev-host
+```
+
+Set these options in the MCP process environment and restart it.
+
+```dotenv
+MOO_CODE_GRAPH_URL=http://127.0.0.1:18788
+MOO_CODE_GRAPH_API_KEY_FILE=/private/path/graph.key
+```
+
+For a reverse proxy set `MOO_CODE_GRAPH_URL=https://graph.example.org`. The MCP client appends the versioned route. No SQLite database, checkpoint or MOO verbs need to be installed on the MCP host for these queries.
+
+### HTTP contract
+
+All requests require `Authorization: Bearer <key>`. POST requests accept a JSON object up to 4 KiB with `Content-Type: application/json`. The database path is fixed by the service operator. The API accepts no SQL, filenames or refresh operations.
+
+| Route | MCP tool | Meaning |
+| --- | --- | --- |
+| `GET /v1/status` | `code_graph_status` | Snapshot timestamps, parser diagnostics count and graph statistics. |
+| `POST /v1/callers` | `find_verb_callers` | Call sites grouped by caller, position, receiver, selector and definition. Candidate counts and inheritance depths summarize possible receivers. |
+| `POST /v1/dependencies` | `find_verb_dependencies` | Raw syntax sites in one verb, including calls, functions, property reads and writes, objects and dynamic expressions. Up to 20 candidate targets per site. Check `more_targets` for truncation. |
+| `POST /v1/refs` | `find_object_references` | A literal object ID finds explicit resolved references including aliases. A symbol finds occurrences of that spelling, including unresolved uses. |
+
+```json
+{"target":"$string_utils:trim","include_unresolved":true,"include_source":true,"limit":25,"offset":0}
+```
+
+All POST routes require `target`. Use `limit` from 1 to 100 (default 25), zero-based `offset` and optional `include_source` for the first 500 characters of each source line. Only callers accepts `include_unresolved`. It adds matching selectors without a known target and labels them as unresolved. Dynamic dispatch can still be missing. Verify live MOO source before editing.
+
+Follow `next_offset` until null, passing the previous `snapshot.exported_at` as `exported_at` on each subsequent page. A changed export or ambiguous target returns HTTP 409. Restart pagination after a refresh. Check `snapshot.checkpoint_mtime` for freshness. A fresh export may come from an old checkpoint.
+
+### Scheduled refresh
+
+`sqlite refresh` extracts and validates a completed checkpoint in a temporary directory, indexes the source, resolves references and publishes the SQLite file atomically. Allow workspace for the full extract beside the export. A changed input during extraction, fatal extractor error, parser error or failed build leaves the previous database available. Monitor stderr for diagnostics. No API restart is needed after a successful refresh.
+
+Use one writer per output. This example checks every 15 minutes with Linux cron and `flock`. Adjust the absolute paths for the service account.
+
+```cron
+*/15 * * * * /usr/bin/flock -n /var/lib/moo-graph/refresh.lock /usr/bin/node /opt/moo-code-graph/dist/cli.js sqlite refresh /srv/moo/current.db --out /var/lib/moo-graph/current.sqlite
+```
+
+The command compares checkpoint modification times, skips an equal time and rejects older input. Use `--force` for a deliberate rollback, a checkpoint replacement with the same timestamp or a rebuild after upgrading the indexer. Point cron at the completed file, never an in-progress checkpoint.
 
 ## Input
 

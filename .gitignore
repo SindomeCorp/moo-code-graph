@@ -12,3 +12,7 @@ index.json
 *.sqlite3
 *.tgz
 *.log
+
+# Local graph API credentials
+*.key
+.moo-refresh-*/

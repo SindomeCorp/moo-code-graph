@@ -140,6 +140,8 @@ export type {
 };
 export { inspectExtractDir, validateExtractDir };
 export { resolveMooCodeGraph };
+export { exportSqlite, type ExportSqliteOptions, type ExportSqliteResult } from "./sqlite/exportSqlite.js";
+export { SQLITE_SCHEMA_VERSION } from "./sqlite/schema.js";
 export { formatUnresolvedReport, reportUnresolved };
 export { formatCoverageReport, reportCoverage };
 export { formatIssuesReport, reportIssues };
@@ -397,3 +399,7 @@ async function closeWriters(writers: ReturnType<typeof createWriters>): Promise<
 function isSourceFileReadError(extractDir: string, path: string | undefined): boolean {
   return path !== undefined && path.startsWith(join(extractDir, "verb_code"));
 }
+
+export { querySqlite, GraphQueryError, type GraphQuery, type GraphOperation } from "./sqlite/query.js";
+export { generateApiKey, serveGraphApi } from "./sqlite/api.js";
+export { refreshSqlite } from "./sqlite/refresh.js";

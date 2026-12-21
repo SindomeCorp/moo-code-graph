@@ -1,3 +1,6 @@
+import { refreshSqlite } from "./sqlite/refresh.js";
+import { generateApiKey, readApiKey, serveGraphApi } from "./sqlite/api.js";
+import { operations, querySqlite, type GraphQuery } from "./sqlite/query.js";
 import { Command } from "commander";
 import { runReportPipeline } from "./web/reportStore.js";
 import { serveReportsApp } from "./web/dynamicReportServer.js";
@@ -19,6 +22,7 @@ import {
   contextForIssue,
   contextForVerb,
   explainReceiver,
+  exportSqlite,
   indexMooCodeGraph,
   inspectExtractDir,
   queryCallers,
@@ -123,6 +127,72 @@ program
       onProgress: options.quiet ? undefined : (event) => console.error(`${event.phase}${event.message ? `: ${event.message}` : ""}`)
     });
     if (!options.quiet) console.log(JSON.stringify(result, null, 2));
+  });
+
+program
+  .command("export-sqlite")
+  .description("Export a resolved graph and its source facts to a standalone SQLite database.")
+  .argument("<resolved-dir>")
+  .requiredOption("--out <file>", "SQLite database file")
+  .option("--graph <dir>", "Override the graph directory recorded in the resolved manifest")
+  .option("--extract <dir>", "Override the extract directory recorded in the resolved manifest")
+  .option("--overwrite", "Replace a previous moo-code-graph SQLite export")
+  .option("--quiet", "Suppress the summary")
+  .action(async (resolvedDir: string, options: {
+    out: string; graph?: string; extract?: string; overwrite?: boolean; quiet?: boolean;
+  }) => {
+    const result = await exportSqlite({
+      resolvedDir,
+      outputPath: options.out,
+      graphDir: options.graph,
+      extractDir: options.extract,
+      overwrite: options.overwrite,
+      onParseError: error => console.error(JSON.stringify(error))
+    });
+    if (!options.quiet) console.log(JSON.stringify(result, null, 2));
+  });
+
+program
+  .command("keygen")
+  .description("Create a private graph API key file without printing or replacing a key.")
+  .requiredOption("--out <file>", "New API key file")
+  .action(async ({ out }: { out: string }) => {
+    await generateApiKey(out);
+    console.log("Graph API key file created.");
+  });
+
+const sqlite = program.command("sqlite").description("Run read-only queries on a SQLite graph export. Outputs JSON.");
+for (const operation of operations) {
+  const command = sqlite.command(operation).argument("<database>");
+  if (operation === "status") {
+    command.action(async (database: string) => console.log(JSON.stringify(await querySqlite(database, operation), null, 2)));
+    continue;
+  }
+  command.argument("<target>", operation === "refs" ? "#object or $symbol" : "object:verb or zero-based #object:index")
+    .option("--limit <n>", "Page size from 1 to 100", Number)
+    .option("--offset <n>", "Zero-based result offset", Number)
+    .option("--exported-at <time>", "Require the same snapshot as the previous page")
+    .option("--include-source", "Include the first 500 characters of each source line");
+  if (operation === "callers") command.option("--include-unresolved", "Include matching selectors with unknown targets");
+  command.action(async (database: string, target: string, options: {
+    limit?: number; offset?: number; exportedAt?: string; includeSource?: boolean; includeUnresolved?: boolean;
+  }) => {
+    const args: GraphQuery = {
+      target, limit: options.limit, offset: options.offset,
+      include_source: options.includeSource, exported_at: options.exportedAt
+    };
+    if (operation === "callers") args.include_unresolved = options.includeUnresolved;
+    console.log(JSON.stringify(await querySqlite(database, operation, args), null, 2));
+  });
+}
+
+sqlite.command("refresh")
+  .description("Rebuild from a completed checkpoint, skipping unchanged checkpoint times.")
+  .argument("<checkpoint>")
+  .requiredOption("--out <file>", "Graph database to publish atomically")
+  .option("--force", "Rebuild even for an equal or older checkpoint time")
+  .action(async (checkpoint: string, options: { out: string; force?: boolean }) => {
+    console.log(JSON.stringify(await refreshSqlite(checkpoint, options.out, options.force), null, 2));
   });
 
 const reportCommand = program.command("report").description("Print human-readable reports from generated graph outputs.");
@@ -265,7 +335,21 @@ reportCommand
     process.stdout.write(formatMutationInvariantsReport(report));
   });
 
-const serveCommand = program.command("serve").description("Serve local web reports for generated graph outputs.");
+const serveCommand = program.command("serve").description("Serve reports or the authenticated SQLite API.");
+
+serveCommand
+  .command("api")
+  .description("Serve one read-only graph on loopback. Use HTTPS termination or a tunnel for remote access.")
+  .argument("<database>")
+  .option("--key-file <path>", "Private API key file")
+  .option("--port <port>", "Loopback port", Number, 8788)
+  .action(async (database: string, options: { keyFile?: string; port: number }) => {
+    const apiKey = await readApiKey(options.keyFile ?? process.env.MOO_CODE_GRAPH_API_KEY_FILE);
+    const api = await serveGraphApi({ database, apiKey, port: options.port });
+    console.log(`Graph API listening at ${api.url}`);
+    process.once("SIGINT", () => void api.close());
+    process.once("SIGTERM", () => void api.close());
+  });
 
 serveCommand
   .command("report")

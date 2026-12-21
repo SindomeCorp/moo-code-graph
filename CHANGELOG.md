@@ -2,6 +2,13 @@
 
 Changes are listed by date, newest first.
 
+## 2026-12-21
+
+### SQLite and remote queries
+
+- Added SQLite export and local queries for snapshot status, verb callers, dependencies and object references.
+- Added a read-only HTTP API with CLI-generated keys and a checkpoint refresh command for scheduled updates. See the [setup guide](README.md#sqlite-queries-and-remote-api).
+
 ## 2026-12-01
 
 ### Code Bugs
