@@ -32,8 +32,8 @@
     "resolvedPropertyCandidateCount": 2731,
     "resolvedRootPropertyRefCount": 336,
     "resolvedRootVerbFunctionCallCount": 13,
-    "resolvedSystemObjectRefCount": 3741,
-    "resolvedVerbCallCandidateCount": 4981,
+    "resolvedSystemObjectRefCount": 3742,
+    "resolvedVerbCallCandidateCount": 4983,
     "rootPropertyRefCount": 336,
     "rootVerbFunctionCallCount": 13,
     "staticPropertyAccessCount": 3746,
@@ -42,13 +42,12 @@
     "unresolvedLiteralObjectRefCount": 0,
     "unresolvedPropertyAccessCount": 2100,
     "unresolvedRootVerbFunctionCallCount": 0,
-    "unresolvedSystemObjectRefCount": 5,
-    "unresolvedVerbCallCandidateCount": 26
+    "unresolvedSystemObjectRefCount": 4,
+    "unresolvedVerbCallCandidateCount": 24
   },
   "unresolvedVerbCallsByReason": {
-    "no_matching_direct_or_inherited_verb": 23,
+    "no_matching_direct_or_inherited_verb": 22,
     "core_candidate_missing_target_object": 1,
-    "no_core_candidate": 1,
     "no_matching_content_item_candidate": 1
   },
   "unresolvedPropertyAccessesByReason": {
@@ -72,7 +71,7 @@
     "missing_object": 1
   },
   "definiteIssueCounts": {
-    "verbCalls": 24,
+    "verbCalls": 22,
     "propertyAccesses": 28
   }
 }

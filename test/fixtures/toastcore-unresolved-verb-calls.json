@@ -66,16 +66,6 @@
     "column": 17
   },
   {
-    "ref": "$cu:yes_or_no",
-    "reason": "no_core_candidate",
-    "sourceVerbId": "#58:37",
-    "sourceVerbName": "@remove-option",
-    "sourcePath": "verb_code/0000000058.0037.remove-option.f97a70df6c3b.moo",
-    "sourceLine": "if ($cu:yes_or_no(tostr(\"Really delete option '\", dobjstr, \" from \", $string_utils:nn(package), \"?\")) == 1)",
-    "line": 13,
-    "column": 4
-  },
-  {
     "ref": "$local:per_player_daily_scan",
     "reason": "core_candidate_missing_target_object",
     "receiverObject": "#-1",
@@ -84,17 +74,6 @@
     "sourcePath": "verb_code/0000000079.0031.measurement_task_body.d0d1d0b4c6ae.moo",
     "sourceLine": "$local:per_player_daily_scan(who);",
     "line": 69,
-    "column": 0
-  },
-  {
-    "ref": "$mail_agent:send_messsage",
-    "reason": "no_matching_direct_or_inherited_verb",
-    "receiverObject": "#46",
-    "sourceVerbId": "#10:46",
-    "sourceVerbName": "connection_name_lookup",
-    "sourcePath": "verb_code/0000000010.0046.connection_name_lookup.7c869d052c12.moo",
-    "sourceLine": "$mail_agent:send_messsage(this, $wiz_utils.gripe_recipients, {\"connection_name_lookup error\", $wiz_utils.gripe_recipients}, {result[\"error\"], result[\"message\"]});",
-    "line": 11,
     "column": 0
   },
   {
