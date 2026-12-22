@@ -2,6 +2,11 @@
 
 Changes are listed by date, newest first.
 
+## Unreleased
+
+- Classify indexed and range assignments as writes to the collection, including root properties. Refresh with `--force` to update an existing index built with the same version.
+- Refuse to replace a graph when the checkpoint program count disagrees with the extracted or indexed sources.
+
 ## v0.2.0 – Impact analysis and investigation tools
 
 - Trace callers of a verb or property and find shortest candidate paths with bounded, paginated SQLite and HTTP searches.

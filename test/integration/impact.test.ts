@@ -48,6 +48,7 @@ async function fixture(t: TestContext) {
   await add(64, 2, "long", '"' + "z".repeat(600) + '";\nthis:entry();');
   await add(64, 3, "first", "return 1;");
   await add(64, 4, "first", "return 2;");
+  await add(64, 5, "indexed", 'this.inherited[this.flag]["key"] = 1;\nthis.inherited[1..this.flag] = {};\n$root_status[1] = 3;');
   const graphDir = join(root, "graph");
   const resolvedDir = join(root, "resolved");
   const database = join(root, "graph.sqlite");
@@ -197,4 +198,18 @@ test("an ambiguous property site is a lead and cannot introduce callers into imp
   assert.equal(result.summary?.verbs, 0);
   assert.equal(result.results?.length, 1);
   assert.equal(result.results?.[0].lead, 1);
+});
+
+test("indexed assignments mark the collection as written and keep keys and bounds as reads", async t => {
+  const db = await fixture(t);
+  const sites = async (target: string, access: "read" | "write") => {
+    const usage = await querySqlite(db, "property-usage", { target, access });
+    return usage.results?.filter(r => r.source_verb_id === "#64:5").map(r => r.line);
+  };
+  assert.deepEqual(await sites("#1.inherited", "write"), [1, 2]);
+  assert.deepEqual(await sites("#1.flag", "read"), [1, 2]);
+  assert.deepEqual(await sites("#1.flag", "write"), []);
+  assert.deepEqual(await sites("#0.root_status", "write"), [3]);
+  const impact = await querySqlite(db, "impact", { target: "#1.inherited", access: "write" });
+  assert.ok(impact.results?.some(r => r.source_verb_id === "#64:5"));
 });

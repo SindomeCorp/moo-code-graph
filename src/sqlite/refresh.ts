@@ -38,6 +38,12 @@ export async function refreshSqlite(checkpoint: string, outputPath: string, forc
     if (extracted.stats.fatalErrorCount || !extracted.stats.objectCount) {
       throw new Error("Checkpoint extraction failed. Check the file format and completion status.");
     }
+    // The extractor can warn and skip an orphan program. Duplicate program
+    // records also collapse to one slot. Neither is a complete snapshot.
+    const { programmedVerbCount, verbCodeFileCount, verbMetadataCount } = extracted.stats;
+    if (programmedVerbCount !== verbCodeFileCount || programmedVerbCount > verbMetadataCount) {
+      throw new Error("Checkpoint program count does not match extracted verb sources.");
+    }
     const after = await stat(checkpoint);
     if (before.ino !== after.ino || before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
       throw new Error("Checkpoint changed during extraction. Retry after the checkpoint completes.");

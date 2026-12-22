@@ -60,6 +60,11 @@ test("refresh preserves full export contents, counts and inherited receivers acr
   assert.ok(!("skipped" in await refreshSqlite(inputPath, fast)));
   assert.ok("skipped" in await refreshSqlite(inputPath, fast));
   const old = await readFile(fast);
+  for (const invalid of ["#1:9", "#1:0"]) {
+    await writeFile(inputPath, checkpoint.replace("#1:1", invalid));
+    await assert.rejects(refreshSqlite(inputPath, fast, true), /program count|statistics disagree/i);
+    assert.deepEqual(await readFile(fast), old);
+  }
   await writeFile(inputPath, checkpoint.replace("peer:ping();", "return @@@???;;;"));
   await assert.rejects(refreshSqlite(inputPath, fast, true), /parser errors/);
   assert.deepEqual(await readFile(fast), old);

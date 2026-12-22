@@ -63,7 +63,8 @@ async function inputs(options: ExportSqliteOptions) {
   const raw = await json<IndexStats>(join(facts, "stats.json"));
   const stats = await json<ResolveStats>(join(edges, "stats.json"));
   if (raw.objectRefCount !== stats.literalObjectRefCount || raw.systemObjectRefCount !== stats.systemObjectRefCount ||
-      (metadata && metadata.verbMetadataCount !== raw.verbCount)) {
+      (metadata && (metadata.fatalErrorCount || metadata.verbMetadataCount !== raw.verbCount ||
+        metadata.programmedVerbCount !== raw.verbCodeFileCount))) {
     throw new Error("Input statistics disagree. Use an extract, graph and resolution from the same run.");
   }
   return { resolved, extract, facts, edges, resolution, index, checkpoint, metadata, raw, stats };
