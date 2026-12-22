@@ -1,15 +1,24 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { appendFile, cp, mkdtemp, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { exportSqlite, generateApiKey, indexMooCodeGraph, querySqlite, refreshSqlite, resolveMooCodeGraph, serveGraphApi } from "../../src/index.js";
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, extra: string[] = []) {
   const root = await mkdtemp(join(tmpdir(), "graph-api-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const extractDir = resolve("test/fixtures/extract-basic");
+  const basic = resolve("test/fixtures/extract-basic");
+  const extractDir = extra.length ? join(root, "extract") : basic;
+  if (extra.length) {
+    await cp(basic, extractDir, { recursive: true });
+    await appendFile(join(extractDir, "verb_code/0000000020.0000.test.abc123.moo"), "\n" + extra.join("\n") + "\n");
+    await appendFile(join(extractDir, "properties.jsonl"), [
+      { object: "#30", objectId: 30, name: "foo", definitionIndex: 3 },
+      { object: "#0", objectId: 0, name: "ou", definitionIndex: 1 }
+    ].map(r => JSON.stringify({ ...r, id: r.object + "." + r.name, kind: "property_definition" })).join("\n") + "\n");
+  }
   const graphDir = join(root, "graph");
   const resolvedDir = join(root, "resolved");
   const outputPath = join(root, "snapshot.sqlite");
@@ -74,6 +83,84 @@ test("Dependency pages retain dynamic selectors, root references and distinct ca
   assert.ok((await querySqlite(database, "refs", { target: "#30" })).results!.length > refs.results.length);
 });
 
+test("Property usage resolves inherited names, clear calls and optional unknown receivers", async t => {
+  const { database } = await fixture(t, [
+    'clear_property(this, "FOO");',
+    'clear_property($ou, "shared");',
+    'clear_property(#40, "shared");',
+    'clear_property(obj, "foo");',
+    'clear_property(#30, "foo");',
+    'clear_property(this, name);',
+    'obj.foo = 3;',
+    '#30.foo = 4;',
+    '#40.name;',
+    '#20.name;'
+  ]);
+  const usage = (target: string, options = {}) => querySqlite(database, "property-usage", { target, ...options });
+  const shared = await usage("#40.SHARED");
+  assert.equal(shared.definition?.id, "#30.shared");
+  assert.ok(shared.results?.some(r => r.name === "shared" && r.receiver_raw === "#40" && r.max_depth === 1));
+  assert.deepEqual((await usage("$ou.shared", { access: "clear" })).results?.map(r => r.receiver_raw), ["$ou", "#40"]);
+  const clears = await usage("#20.foo", { access: "clear", include_source: true });
+  assert.equal(clears.results?.length, 1);
+  assert.equal(clears.results?.[0].source_line, 'clear_property(this, "FOO");');
+  assert.equal(clears.results?.[0].column, 1);
+  const leads = await usage("#20.foo", { access: "clear", include_unresolved: true });
+  assert.deepEqual(leads.results?.map(r => r.confidence), ["candidate", "unresolved"]);
+  assert.equal(leads.results?.[1].target, null);
+  const writes = await usage("#20.foo", { access: "write", include_unresolved: true });
+  assert.deepEqual(writes.results?.map(r => r.receiver_raw), ["this", "obj"]);
+  const page = await usage("#20.foo", { limit: 1 });
+  assert.equal(page.next_offset, 1);
+  const next = await usage("#20.foo", { offset: 1, exported_at: page.snapshot.exported_at });
+  assert.equal(next.next_offset, null);
+  assert.deepEqual([page.results![0], ...next.results!], (await usage("#20.foo")).results);
+  const root = await usage("#0.root_status");
+  assert.ok(root.results?.some(r => r.access_kind === "read"));
+  assert.ok(root.results?.some(r => r.access_kind === "write"));
+  assert.ok((await usage("#0.ou")).results?.some(r => r.receiver_raw === null && r.access_kind === "read"));
+  const names = await usage("$ou.name");
+  assert.ok(names.results?.some(r => r.receiver_raw === "#40" && r.target === "builtin:name"));
+  assert.ok(!names.results?.some(r => r.receiver_raw === "#20"));
+  await assert.rejects(usage("#1:match"), /Expected/);
+  await assert.rejects(usage("#51.absent"), /not found/);
+  await assert.rejects(usage("#20.foo", { access: "delete" }), /Expected access/);
+  await assert.rejects(usage("#20.foo", { exported_at: "old" }), /Snapshot changed/);
+});
+
+test("Overrides stay below the requested receiver, honor selector aliases and visit each descendant once", async t => {
+  const { database } = await fixture(t);
+  const db = new DatabaseSync(database);
+  try {
+    db.exec(`UPDATE verbs SET names_raw='w*ild alternate' WHERE id='#1:1';
+      UPDATE verbs SET names_raw='other wi*ld' WHERE id='#20:0';
+      UPDATE verbs SET names_raw='alternate' WHERE id='#30:0';
+      UPDATE verbs SET names_raw='wild' WHERE id='#40:0';
+      INSERT INTO parents VALUES ('#40',1,'#20'),('#1',1,'#40');
+      INSERT INTO properties VALUES ('#20.foo','#20','foo',9);`);
+  } finally { db.close(); }
+  const find = (target: string, options = {}) => querySqlite(database, "overrides", { target, ...options });
+  const page = await find("#1:WILD", { limit: 1, include_source: true });
+  assert.equal(page.next_offset, 1);
+  assert.equal(page.results?.[0].source_verb_id, "#20:0");
+  assert.equal(page.results?.[0].slot, 1);
+  assert.ok(page.results?.[0].source_line);
+  const next = await find("#1:wild", { offset: 1 });
+  assert.deepEqual(next.results?.map(r => r.source_verb_id), ["#40:0"]);
+  assert.equal(next.results?.[0].line, undefined);
+  assert.equal(next.next_offset, null);
+  assert.deepEqual((await find("#1:wi")).results?.map(r => r.object_id), ["#20"]);
+  assert.deepEqual((await find("#1:1")).results?.map(r => r.object_id), ["#20", "#30", "#40"]);
+  await assert.rejects(find("#1:wild", { include_unresolved: true }), /Unexpected/);
+  await assert.rejects(find("#1:wild", { access: "read" }), /Unexpected/);
+  await assert.rejects(querySqlite(database, "property-usage", { target: "#20.foo" }), /Ambiguous/);
+  const edit = new DatabaseSync(database);
+  edit.exec("DELETE FROM parents WHERE position=1");
+  edit.close();
+  assert.deepEqual((await find("$ou:wild")).results?.map(r => r.object_id), ["#40"]);
+  assert.deepEqual((await find("#40:wild")).results, []);
+});
+
 test("Authenticated API restricts inputs and follows atomic database replacements", async t => {
   const { database, root, resolvedDir } = await fixture(t);
   const keyFile = join(root, "graph.key");
@@ -93,6 +180,14 @@ test("Authenticated API restricts inputs and follows atomic database replacement
   assert.equal((await post('{"target":"#30:1","sql":"anything"}')).status, 400);
   assert.equal((await post("bad json")).status, 400);
   assert.equal((await post("x".repeat(5000))).status, 413);
+  for (const [operation, target] of [["property-usage", "$ou.shared"], ["overrides", "#1:match"]]) {
+    const url = api.url + "/v1/" + operation;
+    const body = JSON.stringify({ target });
+    assert.equal((await fetch(url, { method: "POST", body })).status, 401);
+    const result = await fetch(url, { headers, method: "POST", body });
+    assert.equal(result.status, 200);
+    assert.ok(Array.isArray((await result.json() as { results: unknown[] }).results));
+  }
   const page = await post('{"target":"$ou:notify","limit":1}');
   assert.equal(page.status, 200);
   assert.equal(page.headers.get("cache-control"), "no-store");

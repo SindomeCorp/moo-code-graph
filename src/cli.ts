@@ -168,20 +168,23 @@ for (const operation of operations) {
     command.action(async (database: string) => console.log(JSON.stringify(await querySqlite(database, operation), null, 2)));
     continue;
   }
-  command.argument("<target>", operation === "refs" ? "#object or $symbol" : "object:verb or zero-based #object:index")
+  command.argument("<target>", operation === "refs" ? "#object or $symbol"
+    : operation === "property-usage" ? "object.property" : "object:verb or zero-based #object:index")
     .option("--limit <n>", "Page size from 1 to 100", Number)
     .option("--offset <n>", "Zero-based result offset", Number)
     .option("--exported-at <time>", "Require the same snapshot as the previous page")
     .option("--include-source", "Include the first 500 characters of each source line");
-  if (operation === "callers") command.option("--include-unresolved", "Include matching selectors with unknown targets");
+  if (operation === "callers" || operation === "property-usage") command.option("--include-unresolved", "Include matching names with unknown targets");
+  if (operation === "property-usage") command.option("--access <kind>", "Filter by read, write or clear");
   command.action(async (database: string, target: string, options: {
-    limit?: number; offset?: number; exportedAt?: string; includeSource?: boolean; includeUnresolved?: boolean;
+    limit?: number; offset?: number; exportedAt?: string; includeSource?: boolean; includeUnresolved?: boolean; access?: GraphQuery["access"];
   }) => {
     const args: GraphQuery = {
       target, limit: options.limit, offset: options.offset,
       include_source: options.includeSource, exported_at: options.exportedAt
     };
-    if (operation === "callers") args.include_unresolved = options.includeUnresolved;
+    if (operation === "callers" || operation === "property-usage") args.include_unresolved = options.includeUnresolved;
+    if (operation === "property-usage") args.access = options.access;
     console.log(JSON.stringify(await querySqlite(database, operation, args), null, 2));
   });
 }

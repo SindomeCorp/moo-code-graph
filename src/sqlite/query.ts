@@ -1,9 +1,10 @@
+import { BUILT_IN_PROPERTIES } from "../resolve/builtInProperties.js";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import type { IndexStats, ResolveStats } from "../index.js";
 import { matchesVerbName } from "../resolve/matchVerbName.js";
 import { APPLICATION_ID, SQLITE_SCHEMA_VERSION } from "./schema.js";
 
-export const operations = ["status", "callers", "dependencies", "refs"] as const;
+export const operations = ["status", "callers", "dependencies", "refs", "property-usage", "overrides"] as const;
 export type GraphOperation = typeof operations[number];
 export interface GraphQuery {
   target?: string;
@@ -11,6 +12,7 @@ export interface GraphQuery {
   offset?: number;
   include_source?: boolean;
   include_unresolved?: boolean;
+  access?: "read" | "write" | "clear";
   exported_at?: string;
 }
 
@@ -23,7 +25,11 @@ function validate(operation: GraphOperation, args: GraphQuery) {
     throw new GraphQueryError("Expected a supported operation and JSON object.");
   }
   const allowed = operation === "status" ? [] : ["target", "limit", "offset", "include_source", "exported_at"];
-  if (operation === "callers") allowed.push("include_unresolved");
+  if (operation === "callers" || operation === "property-usage") allowed.push("include_unresolved");
+  if (operation === "property-usage") allowed.push("access");
+  if (args.access !== undefined && !["read", "write", "clear"].includes(args.access)) {
+    throw new GraphQueryError("Expected access to be read, write or clear.");
+  }
   if (Object.keys(args).some(k => !allowed.includes(k))) throw new GraphQueryError("Unexpected query option.");
   if (operation === "status") return;
   if (typeof args.target !== "string" || !args.target.length || args.target.length > 256 || /[\s\x00-\x1f]/.test(args.target)) {
@@ -51,11 +57,22 @@ function objectId(db: DatabaseSync, ref: string): string {
   return String(rows[0].target_object);
 }
 
-function definition(db: DatabaseSync, ref: string) {
+function ancestors(db: DatabaseSync, object: string) {
+  return db.prepare(`WITH RECURSIVE ancestors(id) AS (
+      SELECT parent_id FROM parents WHERE object_id=?
+      UNION SELECT p.parent_id FROM parents p JOIN ancestors a ON p.object_id=a.id
+    ) SELECT id FROM ancestors ORDER BY id`).all(object);
+}
+
+function splitVerb(db: DatabaseSync, ref: string) {
   const pos = ref.indexOf(":");
   if (pos < 1 || pos === ref.length - 1) throw new GraphQueryError("Expected object:verb or a zero-based graph ID.");
   const object = objectId(db, ref.slice(0, pos));
   const name = ref.slice(pos + 1);
+  return [object, name] as const;
+}
+
+function definition(db: DatabaseSync, object: string, name: string) {
   const fields = "id, object_id, verb_index, primary_name, names_raw, has_program, code_hash";
   const byIndex = /^\d+$/.test(name);
   const lookup = db.prepare(`SELECT ${fields} FROM verbs WHERE object_id=? ORDER BY verb_index`);
@@ -63,12 +80,7 @@ function definition(db: DatabaseSync, ref: string) {
     byIndex ? String(row.verb_index) === name : matchesVerbName(String(row.names_raw), name));
   const found = matches(object);
   if (!found.length && !byIndex) {
-    // UNION terminates even for cyclic parent relationships. Preserve all inherited possibilities.
-    const parents = db.prepare(`WITH RECURSIVE ancestors(id) AS (
-      SELECT parent_id FROM parents WHERE object_id=?
-      UNION SELECT p.parent_id FROM parents p JOIN ancestors a ON p.object_id=a.id
-    ) SELECT id FROM ancestors ORDER BY id`).all(object);
-    for (const parent of parents) found.push(...matches(String(parent.id)));
+    for (const parent of ancestors(db, object)) found.push(...matches(String(parent.id)));
   }
   if (!found.length) throw new GraphQueryError("Verb not found in this snapshot.", 404);
   if (found.length > 1) {
@@ -155,6 +167,133 @@ function references(db: DatabaseSync, target: string, size: number, offset: numb
     .all(objectId(db, target), size, offset);
 }
 
+// A named search uses the selector the caller supplied. A graph ID denotes the whole
+// slot, so look for an overlap between any base and descendant alias (including *).
+function overlappingSelector(base: string, names: string) {
+  for (const left of base.split(/\s+/)) {
+    for (const right of names.split(/\s+/)) {
+      for (const alias of [left, right]) {
+        const word = alias.replaceAll("*", "");
+        const min = alias.includes("*") ? Math.max(1, alias.indexOf("*")) : word.length;
+        for (let i = word.length; i >= min && i > 0; i--) {
+          const selector = word.slice(0, i);
+          if (matchesVerbName(left, selector) && matchesVerbName(right, selector)) return selector;
+        }
+      }
+    }
+  }
+}
+
+function overrides(db: DatabaseSync, object: string, selector: string, verb: Row, size: number, offset: number) {
+  const byIndex = /^\d+$/.test(selector);
+  const result: Row[] = [];
+  // UNION visits each descendant once, even with several paths or cycles.
+  const rows = db.prepare(`WITH RECURSIVE tree(id) AS (
+    SELECT ? UNION SELECT p.object_id FROM parents p JOIN tree t ON p.parent_id=t.id
+  ) SELECT v.id source_verb_id, v.object_id, v.names_raw, v.has_program, v.code_hash,
+      v.permissions_raw, v.prepositions_raw, 'verb_override' kind, 0 line, 0 col
+    FROM tree JOIN verbs v ON v.object_id=tree.id WHERE tree.id<>? AND v.id<>?
+    ORDER BY v.object_id, v.verb_index`).iterate(object, object, verb.id);
+  for (const row of rows) {
+    const names = String(row.names_raw);
+    const matched = byIndex ? overlappingSelector(String(verb.names_raw), names)
+      : matchesVerbName(names, selector) ? selector : undefined;
+    if (!matched) continue;
+    if (offset > 0) {
+      offset--;
+      continue;
+    }
+    result.push({ ...row, selector: matched });
+    if (result.length === size) break;
+  }
+  return result;
+}
+
+function propertyDefinition(db: DatabaseSync, target: string): Row {
+  const match = /^([#$][^.:]+)\.([^.]+)$/.exec(target);
+  if (!match) throw new GraphQueryError("Expected #object.property or $symbol.property.");
+  const object = objectId(db, match[1]);
+  const name = match[2].toLowerCase();
+  if (BUILT_IN_PROPERTIES.has(name)) {
+    if (!db.prepare("SELECT 1 FROM objects WHERE id=? AND recycled=0").get(object)) {
+      throw new GraphQueryError("Object not found in this snapshot.", 404);
+    }
+    return { id: "builtin:" + name, object_id: object, name, definition_index: null };
+  }
+  const local = db.prepare("SELECT * FROM properties WHERE object_id=? AND name=?");
+  const found = local.all(object, name);
+  if (!found.length) {
+    for (const parent of ancestors(db, object)) found.push(...local.all(parent.id, name));
+  }
+  if (!found.length) throw new GraphQueryError("Property not found in this snapshot.", 404);
+  if (found.length > 1) throw new GraphQueryError("Ambiguous property. Check the defining objects and slots.", 409);
+  return found[0];
+}
+
+// Schema 1 stores clear_property as a function site. Match a literal second argument
+// only. Never infer an object from a variable's spelling.
+function clearSites(db: DatabaseSync, prop: Row, unresolved: boolean) {
+  const results: Row[] = [];
+  const calls = db.prepare(`SELECT s.id,s.arguments_text,v.object_id FROM sites s JOIN verbs v ON v.id=s.source_verb_id
+    WHERE s.name='clear_property' AND s.kind='function_call'`);
+  for (const call of calls.all()) {
+    const args = /^\((.+),\s*"([^"\\]*)"\s*\)$/s.exec(String(call.arguments_text));
+    if (!args || args[2].toLowerCase() !== String(prop.name).toLowerCase()) continue;
+    const receiver = args[1].trim();
+    let resolved = false;
+    if (/^(this|#-?\d+|\$[\w]+)$/i.test(receiver)) {
+      const ref = receiver.toLowerCase() === "this" ? call.object_id : receiver;
+      try {
+        if (propertyDefinition(db, ref + "." + prop.name).id !== prop.id) continue;
+        resolved = true;
+      } catch (error) {
+        if (!(error instanceof GraphQueryError)) throw error;
+      }
+    }
+    if (resolved || unresolved) results.push({ id: call.id, receiver, resolved: Number(resolved) });
+  }
+  return results;
+}
+
+function propertyUsage(db: DatabaseSync, prop: Row, args: GraphQuery, size: number, offset: number) {
+  const builtin = prop.definition_index === null;
+  const clears = !builtin && (!args.access || args.access === "clear")
+    ? clearSites(db, prop, !!args.include_unresolved) : [];
+  // Group receiver fan-out before pagination. Keep unresolved names separate from
+  // matches on a different, known definition with the same name.
+  return db.prepare(`WITH RECURSIVE tree(id) AS (
+      SELECT $object UNION SELECT p.object_id FROM parents p JOIN tree t ON p.parent_id=t.id WHERE $builtin
+    ), usage AS (
+      SELECT source_verb_id,line,col,receiver_raw,property name,property_id target,
+        CASE WHEN access_kind='expression' THEN 'read' ELSE access_kind END access_kind,
+        confidence,count(*) candidates,min(inheritance_depth) min_depth,max(inheritance_depth) max_depth
+      FROM property_edges WHERE property_id=$property AND definition_index IS $slot
+        AND (NOT $builtin OR receiver_object IN tree)
+      GROUP BY source_verb_id,line,col,receiver_raw,property,access_kind,confidence
+      UNION ALL
+      SELECT source_verb_id,line,col,NULL,$name,$property,
+        CASE WHEN context='assignment_left' THEN 'write' ELSE 'read' END,'candidate',count(*),0,0
+      FROM object_edges WHERE $object='#0' AND reference=('$' || $name)
+      GROUP BY source_verb_id,line,col,context
+      UNION ALL
+      SELECT s.source_verb_id,s.line,s.col,s.receiver_raw,s.name,NULL,s.access_kind,'unresolved',0,NULL,NULL
+      FROM sites s WHERE $unresolved AND s.kind='property_access' AND s.name=$name
+        AND NOT EXISTS (SELECT 1 FROM property_edges e WHERE e.source_verb_id=s.source_verb_id
+          AND e.line=s.line AND e.col=s.col AND e.receiver_raw IS s.receiver_raw AND e.property=s.name)
+      UNION ALL
+      SELECT s.source_verb_id,s.line,s.col,json_extract(j.value,'$.receiver'),$name,
+        CASE WHEN json_extract(j.value,'$.resolved') THEN $property END,'clear',
+        CASE WHEN json_extract(j.value,'$.resolved') THEN 'candidate' ELSE 'unresolved' END,
+        json_extract(j.value,'$.resolved'),NULL,NULL
+      FROM json_each($clears) j JOIN sites s ON s.id=json_extract(j.value,'$.id')
+    ) SELECT *, 'property_usage' kind FROM usage WHERE $access IS NULL OR access_kind=$access
+      ORDER BY source_verb_id,line,col,receiver_raw,access_kind,confidence LIMIT $size OFFSET $offset`).all({
+    $property: prop.id, $slot: prop.definition_index, $object: prop.object_id, $name: prop.name,
+    $builtin: Number(builtin), $unresolved: Number(!!args.include_unresolved), $clears: JSON.stringify(clears),
+    $access: args.access ?? null, $size: size, $offset: offset
+  });
+}
+
 function describe(db: DatabaseSync, rows: Site[], includeSource: boolean) {
   const info = db.prepare("SELECT object_id || ':' || primary_name AS verb, verb_index + 1 AS slot FROM verbs WHERE id=?");
   const source = db.prepare("SELECT source FROM verb_sources WHERE verb_id=?");
@@ -169,6 +308,7 @@ function describe(db: DatabaseSync, rows: Site[], includeSource: boolean) {
       if (includeSource) lines = String(source.get(previous)?.source ?? "").split(/\r?\n/);
     }
     const { line, col, ...rest } = row;
+    if (row.kind === "verb_override" && !row.has_program) return { ...rest, ...meta };
     return {
       ...rest, ...meta, line: Number(line) + 1, column: Number(col) + 1,
       ...(includeSource ? { source_line: lines[Number(line)]?.slice(0, 500) } : {})
@@ -201,12 +341,23 @@ export async function querySqlite(path: string, operation: GraphOperation, args:
         resolution: JSON.parse(String(row.resolution_stats)) as ResolveStats, resolved_at: String(row.resolved_at) };
     }
     const { target = "", offset = 0, limit = 25 } = args;
-    const verb = operation === "refs" ? undefined : definition(db, target);
-    const rows = operation === "refs" ? references(db, target, limit + 1, offset)
-      : operation === "callers" ? callerRows(db, verb!, !!args.include_unresolved, limit + 1, offset)
-      : dependencies(db, String(verb!.id), limit + 1, offset);
+    const size = limit + 1;
+    let subject: Row | undefined;
+    let rows: Site[];
+    if (operation === "refs") {
+      rows = references(db, target, size, offset);
+    } else if (operation === "property-usage") {
+      subject = propertyDefinition(db, target);
+      rows = propertyUsage(db, subject, args, size, offset);
+    } else {
+      const [object, selector] = splitVerb(db, target);
+      subject = definition(db, object, selector);
+      if (operation === "overrides") rows = overrides(db, object, selector, subject, size, offset);
+      else if (operation === "callers") rows = callerRows(db, subject, !!args.include_unresolved, size, offset);
+      else rows = dependencies(db, String(subject.id), size, offset);
+    }
     const result = describe(db, rows.slice(0, limit), !!args.include_source);
-    return { snapshot, target, definition: verb, offset, next_offset: rows.length > limit ? offset + limit : null,
+    return { snapshot, target, definition: subject, offset, next_offset: rows.length > limit ? offset + limit : null,
       results: result, coverage: "Static snapshot. Runtime targets and dynamic calls may be missing." };
   } finally {
     db.close();

@@ -1,3 +1,4 @@
+import { BUILT_IN_PROPERTIES } from "./builtInProperties.js";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type {
@@ -1435,7 +1436,6 @@ function resolveRootVerbFunctionCalls(
   return { rootVerbCallEdges, unresolvedRefs, rootVerbFunctionCallCount: rootCalls.length };
 }
 
-const BUILT_IN_PROPERTIES = new Set(["name", "owner", "programmer", "wizard", "r", "w", "f", "a", "location", "last_move", "contents"]);
 
 async function resolvePropertyAccesses(
   propertyAccesses: PropertyAccessInput[],

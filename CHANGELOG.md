@@ -4,6 +4,11 @@ Changes are listed by date, newest first.
 
 ## 2026-12-21
 
+### Property usage and verb overrides
+
+- Added `sqlite property-usage` and `sqlite overrides` with matching authenticated POST routes. Both use existing schema 1 snapshots, source previews and snapshot-aware pagination.
+- Property queries distinguish reads, writes and literal clears. Unknown receiver matches are opt-in. Override queries follow descendants and honor MOO aliases and abbreviations.
+
 ### SQLite refresh performance
 
 - Pinned the extractor to 0.1.7. Scheduled refreshes now request only the property references needed for resolution and use a temporary SQLite index for lookups.

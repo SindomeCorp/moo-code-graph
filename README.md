@@ -115,6 +115,9 @@ node dist/cli.js sqlite status ./tmp/my-db.sqlite
 node dist/cli.js sqlite callers ./tmp/my-db.sqlite '$string_utils:trim' --include-source --include-unresolved
 node dist/cli.js sqlite dependencies ./tmp/my-db.sqlite '#20:0' --limit 10
 node dist/cli.js sqlite refs ./tmp/my-db.sqlite '$string_utils'
+node dist/cli.js sqlite property-usage ./tmp/my-db.sqlite '$widget.enabled' --include-unresolved
+node dist/cli.js sqlite property-usage ./tmp/my-db.sqlite '#42.enabled' --access clear
+node dist/cli.js sqlite overrides ./tmp/my-db.sqlite '$widget:activate'
 ```
 
 The same operations are available through `await querySqlite(path, operation, options)`. The database opens read-only per query. Numeric graph IDs use zero-based verb indexes. Named targets accept core symbols, verb aliases, MOO abbreviations, inherited definitions and WAIF names such as `#20::example_`. Supply a graph ID to disambiguate definitions. Result lines, columns and MOO slots are one-based. Quoting targets in the shell protects both `$` and `#`.
@@ -148,6 +151,14 @@ MOO_CODE_GRAPH_API_KEY_FILE=/private/path/graph.key
 
 For a reverse proxy set `MOO_CODE_GRAPH_URL=https://graph.example.org`. The MCP client appends the versioned route. No SQLite database, checkpoint or MOO verbs need to be installed on the MCP host for these queries.
 
+### Property usage and overrides
+
+Both operations work with existing schema 1 exports. Update the graph service before enabling the new tools on an MCP host.
+
+- Property usage follows an inherited property back to its definition and includes all uses of that definition, including sibling receivers. Built-in properties are scoped to the requested object and descendants. Duplicate definitions produce an ambiguity error. Set `access` to `read`, `write` or `clear` to filter before pagination. The default includes all three.
+- Clears require a literal property name. The query can resolve `this`, object numbers and core symbols. For other receivers set `include_unresolved: true`. Check unresolved names against live source. Indirect mutations, computed names and runtime dispatch can be missed.
+- Overrides search below the supplied object, even when the base verb is inherited. Named targets match that selector, including aliases and MOO abbreviations. A numeric ID searches all aliases of the specified slot. Results include local definitions with and without programs. Source previews start at the first line. Check the receiver, permissions, argument specification and any `pass()` calls before inferring runtime behavior.
+
 ### HTTP contract
 
 All requests require `Authorization: Bearer <key>`. POST requests accept a JSON object up to 4 KiB with `Content-Type: application/json`. The database path is fixed by the service operator. The API accepts no SQL, filenames or refresh operations.
@@ -157,13 +168,15 @@ All requests require `Authorization: Bearer <key>`. POST requests accept a JSON 
 | `GET /v1/status` | `code_graph_status` | Snapshot timestamps, parser diagnostics count and graph statistics. |
 | `POST /v1/callers` | `find_verb_callers` | Call sites grouped by caller, position, receiver, selector and definition. Candidate counts and inheritance depths summarize possible receivers. |
 | `POST /v1/dependencies` | `find_verb_dependencies` | Raw syntax sites in one verb, including calls, functions, property reads and writes, objects and dynamic expressions. Up to 20 candidate targets per site. Check `more_targets` for truncation. |
+| `POST /v1/property-usage` | `find_property_usage` | Find reads, writes and literal `clear_property` calls for a property definition. Accepts `$symbol.property` or `#object.property`. |
+| `POST /v1/overrides` | `find_verb_overrides` | Find local verb definitions on descendants matching a named selector or a zero-based verb ID. |
 | `POST /v1/refs` | `find_object_references` | A literal object ID finds explicit resolved references including aliases. A symbol finds occurrences of that spelling, including unresolved uses. |
 
 ```json
 {"target":"$string_utils:trim","include_unresolved":true,"include_source":true,"limit":25,"offset":0}
 ```
 
-All POST routes require `target`. Use `limit` from 1 to 100 (default 25), zero-based `offset` and optional `include_source` for the first 500 characters of each source line. Only callers accepts `include_unresolved`. It adds matching selectors without a known target and labels them as unresolved. Dynamic dispatch can still be missing. Verify live MOO source before editing.
+All POST routes require `target`. Use `limit` from 1 to 100 (default 25), zero-based `offset` and optional `include_source` for the first 500 characters of each source line. Callers and property usage accept `include_unresolved` to return matching names on unknown receivers as additional leads. Dynamic dispatch can still be missing. Verify live MOO source before editing.
 
 Follow `next_offset` until null, passing the previous `snapshot.exported_at` as `exported_at` on each subsequent page. A changed export or ambiguous target returns HTTP 409. Restart pagination after a refresh. Check `snapshot.checkpoint_mtime` for freshness. A fresh export may come from an old checkpoint.
 
