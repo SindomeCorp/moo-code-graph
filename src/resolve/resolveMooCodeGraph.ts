@@ -20,7 +20,8 @@ import { loadProperties } from "../load/loadProperties.js";
 import { loadVerbs } from "../load/loadVerbs.js";
 import { createEmptyResolveStats } from "./StatsCollector.js";
 import { writeResolveManifest } from "./ManifestWriter.js";
-import { matchesVerbName } from "./matchVerbName.js";
+import { callable, dispatch } from "./dispatch.js";
+import { matchesVerbName, selectors } from "./matchVerbName.js";
 import type {
   AssignmentInput,
   BranchGuardInput,
@@ -330,6 +331,7 @@ function buildVerbIndex(verbs: ExtractedVerbRecord[]): Map<string, ExtractedVerb
     existing.push(verb);
     index.set(verb.object, existing);
   }
+  for (const list of index.values()) list.sort((a, b) => a.verbIndex - b.verbIndex);
   return index;
 }
 
@@ -981,30 +983,42 @@ function findMatchingVerbs(
   verbIndex: Map<string, ExtractedVerbRecord[]>,
   objectMap: Map<ObjectRef, ExtractedObjectRecord>,
   object: ObjectRef,
-  selector: string
+  selector: string,
+  pass = false
 ): { matches: VerbCandidateMatch[]; cycleDetected: boolean } {
-  const direct = findMatchingVerbsOnObject(verbIndex, object, selector, 0);
-  if (direct.length > 0) return { matches: direct, cycleDetected: false };
-
-  const ancestry = collectAncestors(objectMap, object);
-  const matches: VerbCandidateMatch[] = [];
-  for (const ancestor of ancestry.ancestors) {
-    matches.push(...findMatchingVerbsOnObject(verbIndex, ancestor.object, selector, ancestor.depth, ancestor.path));
-  }
-
-  return { matches, cycleDetected: ancestry.cycleDetected };
+  const { value, path, cycleDetected } = dispatch(object, id => getParentRefs(objectMap.get(id)),
+    id => verbIndex.get(id)?.find(verb => callable(verb.permissionsRaw) &&
+      verb.names.some(name => matchesVerbName(name, selector))), pass);
+  return {
+    matches: value ? [{ verb: value, definedOn: value.object, inheritanceDepth: path.length - 1, inheritancePath: path }] : [],
+    cycleDetected
+  };
 }
 
-function findMatchingVerbsOnObject(
-  verbIndex: Map<string, ExtractedVerbRecord[]>,
-  object: ObjectRef,
-  selector: string,
-  inheritanceDepth: number,
-  inheritancePath: ObjectRef[] = [object]
-): VerbCandidateMatch[] {
-  return (verbIndex.get(object) ?? [])
-    .filter((verb) => verb.names.some((name) => matchesVerbName(name, selector)))
-    .map((verb) => ({ verb, definedOn: object, inheritanceDepth, inheritancePath }));
+// pass() uses the invoked spelling, which can differ from the primary name.
+// A wildcard on the child can also match a more specific alias on a parent.
+function passCandidates(
+  site: CallsiteInput, verbIndex: Map<string, ExtractedVerbRecord[]>, objectMap: Map<ObjectRef, ExtractedObjectRecord>
+) {
+  const source = verbIndex.get(site.sourceObject)?.find(v => v.id === site.sourceVerbId);
+  if (!source) return [];
+  const words = new Set<string>();
+  for (const name of source.names) for (const word of selectors(name)) words.add(word);
+  if (source.names.some(name => name.includes("*"))) {
+    for (const { object } of collectAncestors(objectMap, site.sourceObject).ancestors) {
+      for (const verb of verbIndex.get(object) ?? []) {
+        for (const alias of verb.names) for (const word of selectors(alias)) {
+          if (source.names.some(name => matchesVerbName(name, word))) words.add(word);
+        }
+      }
+    }
+  }
+  const targets = new Map<string, { selector: string; match: VerbCandidateMatch }>();
+  for (const selector of words) {
+    const [match] = findMatchingVerbs(verbIndex, objectMap, site.sourceObject, selector, true).matches;
+    if (match && !targets.has(match.verb.id)) targets.set(match.verb.id, { selector, match });
+  }
+  return targets.values();
 }
 
 interface PropertyCandidateMatch {
@@ -1276,6 +1290,20 @@ async function resolveVerbCallCandidates(
   let staticVerbCallsiteCount = 0;
 
   for (const callsite of callsites) {
+    if (callsite.selectorKind === "pass") {
+      for (const { selector, match } of passCandidates(callsite, verbIndex, objectMap)) {
+        await emit({
+          kind: "verb_call_candidate_edge", sourceVerbId: callsite.sourceVerbId, sourceObject: callsite.sourceObject,
+          sourcePath: callsite.sourcePath, line: callsite.line, column: callsite.column,
+          sourceVerbName: sourceVerbNameFor(sourceVerbNames, callsite.sourceVerbId),
+          receiverKind: "this", receiverRaw: "this", receiverObject: callsite.sourceObject, selector,
+          targetObject: match.definedOn, definedOn: match.definedOn, targetVerbId: match.verb.id,
+          inheritanceDepth: match.inheritanceDepth, inheritancePath: match.inheritancePath,
+          resolutionKind: "pass", confidence: "candidate"
+        });
+      }
+      continue;
+    }
     if (callsite.selectorKind !== "static" || !callsite.selector) {
       continue;
     }
@@ -1315,7 +1343,10 @@ async function resolveVerbCallCandidates(
     let matched = false;
     let cycleDetected = false;
     for (const object of receiverObjects.objects) {
-      const result = findMatchingVerbs(verbIndex, objectMap, object, callsite.selector);
+      // A WAIF sends this:foo() to :foo on its class. Preserve the spelling
+      // at the syntax site so dependency joins still match the source.
+      const waif = callsite.receiverKind === "this" && sourceVerbNames.get(callsite.sourceVerbId)?.startsWith(":");
+      const result = findMatchingVerbs(verbIndex, objectMap, object, waif ? ":" + callsite.selector : callsite.selector);
       cycleDetected ||= result.cycleDetected;
       for (const candidate of result.matches) {
         matched = true;
@@ -1551,7 +1582,10 @@ async function resolvePropertyAccesses(
       continue;
     }
 
-    if (BUILT_IN_PROPERTIES.has(access.property.toLowerCase())) {
+    const waif = access.receiverKind === "this" && sourceVerbNames.get(access.sourceVerbId)?.startsWith(":");
+    const propertyName = waif && !["class", "owner", "wizard", "programmer"].includes(access.property.toLowerCase())
+      ? ":" + access.property : access.property;
+    if (BUILT_IN_PROPERTIES.has(propertyName.toLowerCase())) {
       for (const receiverObject of receiverObjects.objects) {
         await emit({
           kind: "property_candidate_edge",
@@ -1581,7 +1615,7 @@ async function resolvePropertyAccesses(
     let matched = false;
     let cycleDetected = false;
     for (const object of receiverObjects.objects) {
-      const result = findMatchingProperties(propertyIndex, objectMap, object, access.property);
+      const result = findMatchingProperties(propertyIndex, objectMap, object, propertyName);
       cycleDetected ||= result.cycleDetected;
       for (const candidate of result.matches) {
         matched = true;

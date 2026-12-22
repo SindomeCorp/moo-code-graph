@@ -54,6 +54,11 @@ test("refresh preserves full export contents, counts and inherited receivers acr
     actual.close();
   }
   assert.ok("skipped" in await refreshSqlite(inputPath, fast));
+  const legacy = new DatabaseSync(fast);
+  legacy.exec("UPDATE snapshot SET indexer_version='0.1.0'");
+  legacy.close();
+  assert.ok(!("skipped" in await refreshSqlite(inputPath, fast)));
+  assert.ok("skipped" in await refreshSqlite(inputPath, fast));
   const old = await readFile(fast);
   await writeFile(inputPath, checkpoint.replace("peer:ping();", "return @@@???;;;"));
   await assert.rejects(refreshSqlite(inputPath, fast, true), /parser errors/);

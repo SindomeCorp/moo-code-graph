@@ -12,7 +12,7 @@ export type ReceiverKind =
   | "expression"
   | "unknown";
 
-export type SelectorKind = "static" | "dynamic" | "unknown";
+export type SelectorKind = "pass" | "static" | "dynamic" | "unknown";
 export type AccessKind = "read" | "write";
 export type ControlFlowKind = "top_level" | "branch" | "loop" | "branch_loop";
 

@@ -163,13 +163,31 @@ Both operations work with existing schema 1 exports. Update the graph service be
 - Clears require a literal property name. The query can resolve `this`, object numbers and core symbols. For other receivers set `include_unresolved: true`. Check unresolved names against live source. Indirect mutations, computed names and runtime dispatch can be missed.
 - Overrides search below the supplied object, even when the base verb is inherited. Named targets match that selector, including aliases and MOO abbreviations. A numeric ID searches all aliases of the specified slot. Results include local definitions with and without programs. Source previews start at the first line. Check the receiver, permissions, argument specification and any `pass()` calls before inferring runtime behavior.
 
+### Impact and paths
+
+Run these against the published SQLite file or send the same parameters to the API. Substitute names from your own checkpoint.
+
+```sh
+node dist/cli.js sqlite impact current.sqlite '$service:ping' --depth 3 --context-lines 2
+node dist/cli.js sqlite impact current.sqlite '$service.flag' --access write --include-unresolved
+node dist/cli.js sqlite path current.sqlite '$service:run' '$service:ping'
+```
+
+- `impact` traces callers breadth-first. A property use is the first hop. Its filter applies only to that hop. The default depth is 2 with up to 100 distinct verbs beyond the target. A verb is expanded once. Repeated sites, cycles and shared callers remain visible. `source_verb_id` calls or uses `target`. `depth` is the distance through that site back to the requested definition.
+- Verb impact also lists matching descendant definitions of the requested receiver. Set `include_overrides: false` or use `--no-overrides` to omit them. `pass_count` counts syntactic sites. A conditional `pass()` may never execute. Check `pass_call` rows for candidate delegation and `dependencies` for calls with no known parent. A matching override alone creates no call edge.
+- `path` takes `from` and `to` verb references. It searches backwards from `to` and returns a shortest candidate chain in call order, numbered by `hop`. Defaults are depth 6 and 500 verbs. Inspect `summary.found` and `summary.hops`. An identical start and end has zero hops. An empty result cannot rule out a runtime path.
+- Both searches accept `depth` 1–8 and `max_verbs` 1–500. They examine at most four times `max_verbs` sites and return up to `max_verbs` extra override definitions. Check `summary.truncated_by` for `depth`, `max_verbs`, `max_sites` or `max_overrides`. Pagination slices the bounded result. For larger searches, narrow the target or continue from a boundary verb.
+- Multiple possible definitions at one site make it ambiguous. Neither search expands those sites. Impact marks them with `lead: 1` and can also include unresolved names at the initial target with `include_unresolved: true`. Verify the receiver and invoked alias live before following a lead.
+
 ### HTTP contract
 
 All requests require `Authorization: Bearer <key>`. POST requests accept a JSON object up to 4 KiB with `Content-Type: application/json`. The database path is fixed by the service operator. The API accepts no SQL, filenames or refresh operations.
 
 | Route | MCP tool | Meaning |
 | --- | --- | --- |
-| `GET /v1/status` | `code_graph_status` | Snapshot timestamps, parser diagnostics count and graph statistics. |
+| `GET /v1/status` | `code_graph_status` | Versions, capabilities, ages, parser diagnostics count and graph statistics. |
+| `POST /v1/impact` | `find_impact` | Incoming callers of a verb or property uses, plus optional overrides. |
+| `POST /v1/path` | `find_verb_path` | A shortest candidate path between two verbs. |
 | `POST /v1/callers` | `find_verb_callers` | Call sites grouped by caller, position, receiver, selector and definition. Candidate counts and inheritance depths summarize possible receivers. |
 | `POST /v1/dependencies` | `find_verb_dependencies` | Raw syntax sites in one verb, including calls, functions, property reads and writes, objects and dynamic expressions. Up to 20 candidate targets per site. Check `more_targets` for truncation. |
 | `POST /v1/property-usage` | `find_property_usage` | Find reads, writes and literal `clear_property` calls for a property definition. Accepts `$symbol.property` or `#object.property`. |
@@ -180,7 +198,9 @@ All requests require `Authorization: Bearer <key>`. POST requests accept a JSON 
 {"target":"$string_utils:trim","include_unresolved":true,"include_source":true,"limit":25,"offset":0}
 ```
 
-All POST routes require `target`. Use `limit` from 1 to 100 (default 25), zero-based `offset` and optional `include_source` for the first 500 characters of each source line. Callers and property usage accept `include_unresolved` to return matching names on unknown receivers as additional leads. Dynamic dispatch can still be missing. Verify live MOO source before editing.
+Status includes `graph_version`, `api_version`, `operations`, `capabilities`, `extractor_version` and `snapshot.indexer_version`. `index_age_seconds` and `checkpoint_age_seconds` measure different events and are null for unknown dates. `last_successful_refresh` is the publication time of this export. Check the service journal for subsequent failed attempts. With an older schema 1 index, `pass_count` is null and coverage warns to rebuild. A scheduled refresh rebuilds on an indexer version change even if the checkpoint time is unchanged.
+
+All POST routes except `path` require `target`. Path requires `from` and `to` instead. Use `limit` from 1 to 100 (default 25), zero-based `offset` and optional `include_source` for the first 500 characters of each source line. Set `context_lines` from 1 to 5 for `source_context` with numbered lines on both sides of the match, each capped at 500 characters. This implies `include_source`. Zero leaves context off. Callers, impact and property usage accept `include_unresolved` to return matching names on unknown receivers as additional leads. Dynamic dispatch can still be missing. Verify live MOO source before editing.
 
 Follow `next_offset` until null, passing the previous `snapshot.exported_at` as `exported_at` on each subsequent page. A changed export or ambiguous target returns HTTP 409. Restart pagination after a refresh. Check `snapshot.checkpoint_mtime` for freshness. A fresh export may come from an old checkpoint.
 
@@ -200,7 +220,7 @@ Use one writer per output. This example checks every 15 minutes with Linux cron 
 */15 * * * * /usr/bin/flock -n /var/lib/moo-graph/refresh.lock /usr/bin/node /opt/moo-code-graph/dist/cli.js sqlite refresh /srv/moo/current.db --out /var/lib/moo-graph/current.sqlite
 ```
 
-The command compares checkpoint modification times, skips an equal time and rejects older input. Use `--force` for a deliberate rollback, a checkpoint replacement with the same timestamp or a rebuild after upgrading the indexer. Point cron at the completed file, never an in-progress checkpoint.
+The command skips an unchanged checkpoint when the indexer version matches and the previous parse was clean. It rejects older input. Use `--force` for a deliberate rollback, a checkpoint replacement with the same timestamp or an intentional rebuild. Point cron at the completed file, never an in-progress checkpoint.
 
 After upgrading the checkout, install its locked dependencies and rebuild. Query-only updates can reuse a compatible snapshot. If an indexer change requires a forced refresh, verify that the checkpoint is current first. Run the initial check separately from scheduled jobs, using the same lock. The existing key is reusable.
 
@@ -587,7 +607,7 @@ await reportCoverage({ resolvedDir: "./resolved/latest" });
 
 The MVP emits:
 
-- `verb_call` facts in `callsites.jsonl`
+- `verb_call` facts in `callsites.jsonl`, including `selectorKind: "pass"` for inherited delegation
 - `function_call` facts in `function_calls.jsonl`
 - `object_reference` facts in `object_refs.jsonl`
 - `system_object_ref` facts in `system_object_refs.jsonl`

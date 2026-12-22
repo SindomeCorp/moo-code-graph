@@ -5,6 +5,7 @@ import { resolveBatches } from "../resolve/resolveMooCodeGraph.js";
 import { withPropertyIndex } from "./propertyIndex.js";
 import { indexVerbs } from "../indexVerbs.js";
 import { exportSqlite } from "./exportSqlite.js";
+import { VERSION } from "../version.js";
 import { querySqlite } from "./query.js";
 
 // The scheduler serializes writers. Only the published file is needed by the API.
@@ -17,7 +18,9 @@ export async function refreshSqlite(checkpoint: string, outputPath: string, forc
   });
   if (existing && !force) {
     const { snapshot } = await querySqlite(outputPath, "status");
-    if (!snapshot.parse_errors && snapshot.checkpoint_mtime === mtime) return { skipped: true, snapshot };
+    if (snapshot.indexer_version === VERSION && !snapshot.parse_errors && snapshot.checkpoint_mtime === mtime) {
+      return { skipped: true, snapshot };
+    }
     if (snapshot.checkpoint_mtime && snapshot.checkpoint_mtime > mtime) {
       throw new Error("Checkpoint predates the published graph. Use --force for an intentional rollback.");
     }

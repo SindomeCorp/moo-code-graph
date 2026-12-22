@@ -199,7 +199,8 @@ async function populate(db: DatabaseSync, input: Inputs, onParseError?: (error: 
   const site = db.prepare("INSERT INTO sites VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?)");
   const at = (row: LocatedFact) => [row.sourceVerbId, row.line, row.column] as const;
   await load<CallsiteInput>(facts, "callsites", raw.callsiteCount, r => {
-    site.run(...at(r), r.kind, r.selector ?? null, r.selectorExpression ?? null, r.receiverKind, r.receiverRaw,
+    const pass = r.selectorKind === "pass";
+    site.run(...at(r), pass ? "pass_call" : r.kind, pass ? "pass" : r.selector ?? null, r.selectorExpression ?? null, r.receiverKind, r.receiverRaw,
       null, r.argumentsText, r.selectorKind);
   });
   await load<FunctionCallInput>(facts, "function_calls", raw.functionCallCount, r => {

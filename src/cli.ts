@@ -1,3 +1,4 @@
+import { VERSION } from "./version.js";
 import { refreshSqlite } from "./sqlite/refresh.js";
 import { generateApiKey, readApiKey, serveGraphApi } from "./sqlite/api.js";
 import { operations, querySqlite, type GraphQuery } from "./sqlite/query.js";
@@ -43,7 +44,7 @@ import type { IssueBucket, IssueDomain } from "./report/reportIssues.js";
 
 const program = new Command();
 
-program.name("moo-code-graph").description("Extract raw MOO code facts from ToastStunt extractor output.").version("0.1.0");
+program.name("moo-code-graph").description("Extract raw MOO code facts from ToastStunt extractor output.").version(VERSION);
 
 program
   .command("run-report")
@@ -168,29 +169,36 @@ for (const operation of operations) {
     command.action(async (database: string) => console.log(JSON.stringify(await querySqlite(database, operation), null, 2)));
     continue;
   }
-  command.argument("<target>", operation === "refs" ? "#object or $symbol"
-    : operation === "property-usage" ? "object.property" : "object:verb or zero-based #object:index")
-    .option("--limit <n>", "Page size from 1 to 100", Number)
+  if (operation === "path") command.argument("<from>").argument("<to>");
+  else command.argument("<target>", operation === "refs" ? "#object or $symbol"
+    : operation === "property-usage" ? "object.property" : operation === "impact" ? "object:verb or object.property"
+    : "object:verb or zero-based #object:index");
+  command.option("--limit <n>", "Page size from 1 to 100", Number)
     .option("--offset <n>", "Zero-based result offset", Number)
     .option("--exported-at <time>", "Require the same snapshot as the previous page")
+    .option("--context-lines <n>", "Include up to five lines before and after a match", Number)
     .option("--include-source", "Include the first 500 characters of each source line");
-  if (operation === "callers" || operation === "property-usage") command.option("--include-unresolved", "Include matching names with unknown targets");
-  if (operation === "property-usage") command.option("--access <kind>", "Filter by read, write or clear");
-  command.action(async (database: string, target: string, options: {
-    limit?: number; offset?: number; exportedAt?: string; includeSource?: boolean; includeUnresolved?: boolean; access?: GraphQuery["access"];
-  }) => {
-    const args: GraphQuery = {
-      target, limit: options.limit, offset: options.offset,
-      include_source: options.includeSource, exported_at: options.exportedAt
-    };
-    if (operation === "callers" || operation === "property-usage") args.include_unresolved = options.includeUnresolved;
-    if (operation === "property-usage") args.access = options.access;
+  if (["callers", "property-usage", "impact"].includes(operation)) command.option("--include-unresolved", "Include matching names with unknown targets");
+  if (operation === "property-usage" || operation === "impact") command.option("--access <kind>", "Filter by read, write or clear");
+  if (operation === "impact") command.option("--no-overrides", "Omit descendant definitions");
+  if (operation === "impact" || operation === "path") {
+    command.option("--depth <n>", "Maximum traversal depth (1-8)", Number)
+      .option("--max-verbs <n>", "Maximum distinct verbs visited (1-500)", Number);
+  }
+  command.action(async () => {
+    const [database, first, second] = command.args;
+    const options = command.opts();
+    const args: GraphQuery = operation === "path" ? { from: first, to: second } : { target: first };
+    for (const [key, value] of Object.entries(options)) {
+      const field = key === "overrides" ? "include_overrides" : key.replace(/[A-Z]/g, c => "_" + c.toLowerCase());
+      Object.assign(args, { [field]: value });
+    }
     console.log(JSON.stringify(await querySqlite(database, operation, args), null, 2));
   });
 }
 
 sqlite.command("refresh")
-  .description("Rebuild from a completed checkpoint, skipping unchanged checkpoint times.")
+  .description("Rebuild when the checkpoint time or indexer version changes.")
   .argument("<checkpoint>")
   .requiredOption("--out <file>", "Graph database to publish atomically")
   .option("--force", "Rebuild even for an equal or older checkpoint time")

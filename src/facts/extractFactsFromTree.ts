@@ -66,6 +66,14 @@ export function extractFactsFromTree(tree: MooTree, source: string, meta: Source
         ...classifySelector(selector, source),
         argumentsText: args ? nodeText(source, args) : ""
       });
+    } else if (node.type === "pass_call") {
+      const args = node.childForFieldName("arguments");
+      facts.callsites.push({
+        kind: "verb_call", ...meta, ...locationOf(node), ...controlFlow,
+        ...inlineErrorContext(node, source, ["E_VERBNF", "ANY"]),
+        receiverKind: "this", receiverRaw: "this", selectorKind: "pass",
+        argumentsText: args ? nodeText(source, args) : ""
+      });
     } else if (node.type === "function_call") {
       const fn = node.childForFieldName("function");
       const args = node.childForFieldName("arguments");

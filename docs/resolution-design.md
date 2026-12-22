@@ -83,12 +83,13 @@ Static verb call candidates:
 - Resolve loop variables over `children(known_object)` and `parents(known_object)` using extractor `children` and `parents` metadata. This mirrors ToastStunt built-ins from `src/objects.cc`.
 - Match candidates from `verbs.jsonl` by receiver object, using all verb aliases in `names`.
 - Alias matching follows ToastStunt `verbcasecmp` behavior: exact names match case-insensitively, embedded `*` marks an optional suffix segment (`l*ook` matches `l`, `lo`, `loo`, and `look`), and terminal `*` matches any remaining selector text.
-- If direct matches exist on the receiver object, emit direct candidate edges with `inheritanceDepth: 0`.
+- Choose the first matching executable slot on the receiver at `inheritanceDepth: 0`. Missing permission metadata leaves a slot eligible. A verb with no program can still win lookup.
 - If no direct match exists, walk parent objects from `objects.jsonl` and emit inherited candidate edges with `resolutionKind: "inherited_static_receiver_static_selector"` and `inheritanceDepth` set to the parent distance.
 - Candidate edges include `inheritancePath`, starting with the receiver object and ending with the object that defines the matched verb.
 - `this` callsites use `resolutionKind: "this_static_selector"` for direct matches and `resolutionKind: "this_inherited_static_selector"` for inherited matches.
 - Parent traversal is cycle-safe. Cyclic ancestry without a matching verb emits `unresolved_ref` with `reason: "ancestor_cycle"`.
-- Emit one candidate edge per matching verb record.
+- Search parent subtrees depth-first in declared order. Stop at the first callable definition per known receiver. A WAIF verb uses the `:` prefix when looking up calls and custom properties on `this`.
+- A `pass_call` starts at the parents of the defining object. Emit `resolutionKind: "pass"` once per distinct parent target at that site. Aliases and abbreviations can yield several possible targets. A missing match leaves a raw site with no known targets. Open-ended patterns use representative spellings and runtime names may differ.
 - Emit `unresolved_ref` with `refKind: "verb_call"` when the receiver identity is missing or no matching verb exists.
 - Emit unresolved receiver findings with `reason: "unbound_variable_receiver"` when a variable receiver has no prior known object binding or shape evidence.
 - Emit unresolved receiver findings with `reason: "runtime_object_receiver"` for built-in runtime object variables such as `dobj` and `iobj`. ToastStunt defines these slots in `src/sym_table.cc` and populates them in `src/execute.cc`; their concrete values are task/runtime dependent.

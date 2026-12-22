@@ -33,7 +33,7 @@ Rows are raw syntax facts. They are not resolved graph edges. This package does 
 {
   "sourceExtractDir": "./extract/latest",
   "sourceSnapshotId": "latest",
-  "indexerVersion": "0.1.0",
+  "indexerVersion": "0.2.0",
   "factSchemaVersion": "raw-code-facts/v7",
   "startedAt": "2026-06-11T00:00:00.000Z",
   "completedAt": "2026-06-11T00:00:10.000Z",
@@ -52,7 +52,7 @@ Required fields:
 - source metadata fields
 - `receiverKind`: `"this" | "player" | "caller" | "literal_object" | "system_object" | "variable" | "property_access" | "computed_property_access" | "expression" | "unknown"`
 - `receiverRaw`: raw receiver text
-- `selectorKind`: `"static" | "dynamic" | "unknown"`
+- `selectorKind`: `"static" | "dynamic" | "pass" | "unknown"`. A `pass` site has receiver `this`, the original arguments and no fixed selector. The caller supplies the actual spelling at runtime.
 - `argumentsText`: raw argument-list text
 
 Static selector fields:

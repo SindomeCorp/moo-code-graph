@@ -2,6 +2,13 @@
 
 Changes are listed by date, newest first.
 
+## v0.2.0 – Impact analysis and investigation tools
+
+- Trace callers of a verb or property and find shortest candidate paths with bounded, paginated SQLite and HTTP searches.
+- Index `pass()` sites, show potential parent delegation and use ordered executable lookup for multiple inheritance, aliases, abbreviations and WAIF methods.
+- Request numbered source context on every search. Inspect versions, capabilities, snapshot age and last successful publication with `status`.
+- Existing SQLite schema 1 snapshots stay readable. The first refresh with this indexer rebuilds them automatically. See the [upgrade guide](docs/graph-api.md#upgrade).
+
 ## 2026-12-21
 
 ### Deployment and release verification

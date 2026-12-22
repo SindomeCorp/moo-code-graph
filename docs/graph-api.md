@@ -7,7 +7,7 @@ Use this guide to serve a private, searchable snapshot of a ToastStunt checkpoin
 | Graph host, usually the checkpoint host | A timer starts a one-shot refresh. A separate API service reads the last published SQLite file on `127.0.0.1:8788`. |
 | MCP host, possibly the same machine | `moo-mcp` or another server calls the API. On separate hosts an optional SSH service forwards local port `18788` to the graph host. |
 
-For an existing installation, skip to [connect the client](#connect-the-client), [monitor the services](#monitor-the-services) or [upgrade](#upgrade). See the [HTTP contract](../README.md#http-contract) for all six queries. The separate web report app on port 8787 does not provide this API.
+For an existing installation, skip to [connect the client](#connect-the-client), [monitor the services](#monitor-the-services) or [upgrade](#upgrade). See the [HTTP contract](../README.md#http-contract) for all eight queries. The separate web report app on port 8787 does not provide this API.
 
 ## 1. Prepare the graph host
 
@@ -110,7 +110,7 @@ sudo systemctl status moo-graph-api.service moo-graph-refresh.timer --no-pager
 sudo systemctl list-timers --all moo-graph-refresh.timer
 ```
 
-The [timer](../examples/systemd/moo-graph-refresh.timer) checks every quarter hour, with a 30-second accuracy window. It catches up after downtime. The timer never creates a MOO checkpoint. A check skips an unchanged checkpoint timestamp and rejects an older one. A successful build publishes the new file atomically. The next API request opens it automatically. If extraction fails, the input changes during extraction or a parser error occurs, the old snapshot remains in use.
+The [timer](../examples/systemd/moo-graph-refresh.timer) checks every quarter hour, with a 30-second accuracy window. It catches up after downtime. The timer never creates a MOO checkpoint. A check skips an unchanged timestamp when the indexer version matches and the last parse was clean. It rejects older checkpoints. A successful build publishes the new file atomically. The next API request opens it automatically. If extraction fails, the input changes during extraction or a parser error occurs, the old snapshot remains in use.
 
 Run one scheduler per output. Disable any old cron entry. The refresh unit uses the same non-blocking lock for each build. To check immediately, run `sudo systemctl start moo-graph-refresh.service`. To change the schedule, edit `OnCalendar=` in the installed timer, check the expression with `systemd-analyze calendar '*-*-* *:00/15:00'`, run `sudo systemctl daemon-reload` and restart the timer.
 
@@ -227,11 +227,11 @@ graph_request() {
     curl -fsS -H @- -H 'Content-Type: application/json' "$MOO_CODE_GRAPH_URL/v1/$1" "${@:2}"
 }
 
-graph_request status | jq '.snapshot'
+graph_request status | jq '{snapshot, graph_version, extractor_version, operations, capabilities, checkpoint_age_seconds, index_age_seconds}'
 graph_request callers --data '{"target":"$string_utils:trim","limit":3}' | jq '.results'
 ```
 
-For **moo-mcp**, put the two settings in the MCP process environment or its private `.env` file using an absolute key path. Restart the MCP process, reconnect clients and run `code_graph_status`. All six tools are available with every profile. Follow the [MCP setup and verification guide](https://github.com/SindomeCorp/moo-mcp/blob/main/docs/code-graph.md) for stdio and shared HTTP.
+For **moo-mcp**, put the two settings in the MCP process environment or its private `.env` file using an absolute key path. Restart the MCP process, reconnect clients and run `code_graph_status`. All eight tools are available with every profile. Follow the [MCP setup and verification guide](https://github.com/SindomeCorp/moo-mcp/blob/main/docs/code-graph.md) for stdio and shared HTTP.
 
 For **another MCP server**, use the [JavaScript example](https://github.com/SindomeCorp/moo-mcp/blob/main/examples/graph-server.mjs) or implement the [HTTP contract](../README.md#http-contract). The graph URL speaks HTTP JSON. A client that expects the Model Context Protocol connects to the MCP server.
 
@@ -287,7 +287,9 @@ git pull --ff-only && npm ci && npm run build &&
   sudo systemctl start moo-graph-refresh.timer
 ```
 
-Recheck API status, timer and client tools. A failed upgrade can leave the timer stopped. Restore the previous working build and start the timer again if needed. The six queries use schema 1. Query-only updates can reuse an existing graph. When an indexer change requires rebuilding the same checkpoint, verify the input is current and run the locked command manually outside scheduled work. `--force` also permits rollback to an older checkpoint.
+Recheck API status, timer and client tools. A failed upgrade can leave the timer stopped. Restore the previous working build and start the timer again if needed. All eight queries use SQLite schema 1. When upgrading from v0.1.0, run `sudo systemctl start moo-graph-refresh.service` or wait for the timer. The new indexer rebuilds the current checkpoint once. Check `code_graph_status` for `impact` and `path` in `operations` and true values for `capabilities.pass_calls` and `capabilities.ordered_dispatch` before relying on the new edges. A newer server can read the old snapshot during the rebuild.
+
+For a manual rebuild outside scheduled work, verify the input is current first. `--force` also permits rollback to an older checkpoint.
 
 ```bash
 cd /home/moo/moo-code-graph

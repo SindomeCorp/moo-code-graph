@@ -268,6 +268,7 @@ export interface VerbCallCandidateEdge extends SourceMetadata {
   inheritancePath: ObjectRef[];
   targetVerbId: `${ObjectRef}:${number}`;
   resolutionKind:
+    | "pass"
     | "static_receiver_static_selector"
     | "inherited_static_receiver_static_selector"
     | "this_static_selector"

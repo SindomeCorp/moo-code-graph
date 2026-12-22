@@ -268,7 +268,7 @@ export function formatCallerQuery(result: CallerQueryResult): string {
   for (const edge of result.callers) {
     lines.push(
       `  ${formatLocation(edge)} ${edge.sourceObject}:${edge.sourceVerbName} ${
-        edge.kind === "root_verb_call_edge" ? edge.function : `${edge.receiverRaw}:${edge.selector}`
+        edge.kind === "root_verb_call_edge" ? edge.function : edge.resolutionKind === "pass" ? "pass()" : `${edge.receiverRaw}:${edge.selector}`
       }`
     );
   }
@@ -368,7 +368,8 @@ function formatLocation(row: { sourcePath: string; line: number; column: number 
 }
 
 function formatVerbCandidate(edge: VerbCallCandidateEdge): string {
-  return `${formatLocation(edge)} ${edge.sourceObject}:${edge.sourceVerbName} ${edge.receiverRaw}:${edge.selector} -> ${edge.targetVerbId} via ${edge.definedOn}`;
+  const call = edge.resolutionKind === "pass" ? "pass()" : `${edge.receiverRaw}:${edge.selector}`;
+  return `${formatLocation(edge)} ${edge.sourceObject}:${edge.sourceVerbName} ${call} -> ${edge.targetVerbId} via ${edge.definedOn}`;
 }
 
 function formatRootVerbCall(edge: RootVerbCallEdge): string {

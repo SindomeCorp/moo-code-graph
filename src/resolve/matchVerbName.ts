@@ -37,3 +37,19 @@ function matchesVerbAliasList(pattern: string, selector: string): boolean {
 
   return false;
 }
+
+// Representative invocations, including abbreviations and open-ended aliases.
+export function* selectors(alias: string) {
+  const word = alias.replaceAll("*", "");
+  const min = alias.includes("*") ? Math.max(1, alias.indexOf("*")) : word.length;
+  for (let i = word.length; i >= min && i > 0; i--) yield word.slice(0, i);
+  if (alias.endsWith("*")) yield word + "_";
+}
+
+export function overlappingSelector(base: string, names: string) {
+  for (const alias of [...base.split(/\s+/), ...names.split(/\s+/)]) {
+    for (const word of selectors(alias)) {
+      if (matchesVerbName(base, word) && matchesVerbName(names, word)) return word;
+    }
+  }
+}
