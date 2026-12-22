@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import type { Server as HttpServer } from "node:http";
 import { fileURLToPath } from "node:url";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import express, { type Express, type Request, type Response } from "express";
 import { readReportItems, readReportsCatalog, readReportSummary, rerunLatestExtractReport, type RunReportResult } from "./reportStore.js";
 import { buildNeighborhoodGraph, buildOverviewGraph, buildSourceVerbGraph, searchReportGraph } from "./graphProjection.js";
@@ -151,7 +151,7 @@ export function createReportsApp(options: { reportsDir: string; appDir?: string;
   if (existsSync(appDir)) {
     app.use(express.static(appDir, { index: false }));
     app.use((_request, response) => {
-      response.sendFile(join(appDir, "index.html"));
+      response.sendFile("index.html", { root: appDir });
     });
   } else {
     app.get("/", (_request, response) => {

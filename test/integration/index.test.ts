@@ -1277,7 +1277,11 @@ test("resolve creates conservative identity edges and unresolved refs", async ()
         "utf8"
       );
 
-      const app = createReportsApp({ reportsDir: reportsRoot, appDir: join(reportsRoot, "missing-app") });
+      // An installation under a hidden parent must still serve the public app entry point.
+      const appDir = join(reportsRoot, ".checkout", "web-app");
+      await mkdir(appDir, { recursive: true });
+      await writeFile(join(appDir, "index.html"), "<main>Report fixture</main>");
+      const app = createReportsApp({ reportsDir: reportsRoot, appDir });
       const dynamicServer = await new Promise<import("node:http").Server>((resolveServer, reject) => {
         const pending = app.listen(0, "127.0.0.1");
         pending.once("error", reject);
@@ -1287,6 +1291,9 @@ test("resolve creates conservative identity edges and unresolved refs", async ()
         const address = dynamicServer.address();
         assert(address && typeof address === "object");
         const baseUrl = `http://127.0.0.1:${address.port}`;
+        const home = await fetch(baseUrl);
+        assert.equal(home.status, 200);
+        assert.equal(await home.text(), "<main>Report fixture</main>");
         const catalogResponse = await fetch(`${baseUrl}/api/catalog`);
         assert.equal(catalogResponse.status, 200);
         assert.equal(((await catalogResponse.json()) as { latest?: { dbName?: string } }).latest?.dbName, "fixture");
