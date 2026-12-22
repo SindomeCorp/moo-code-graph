@@ -1,6 +1,6 @@
 {
   "name": "@sindomecorp/moo-code-graph",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Raw MOO code fact extraction for ToastStunt extractor output.",
   "type": "module",
   "main": "./dist/index.js",
@@ -46,7 +46,7 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@sindomecorp/toaststunt-db-extractor": "0.1.7",
+    "@sindomecorp/toaststunt-db-extractor": "0.1.8",
     "commander": "^14.0.2",
     "cytoscape": "^3.34.0",
     "cytoscape-cola": "^2.5.1",

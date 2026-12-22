@@ -138,7 +138,7 @@ test("property impact follows resolved users and filters reads, writes and clear
 test("versioned status, legacy coverage, context boundaries, authentication and parameter validation", async t => {
   const database = await fixture(t);
   const status = await querySqlite(database, "status");
-  assert.equal(status.graph_version, "0.2.0");
+  assert.equal(status.graph_version, "0.2.1");
   assert.equal(status.api_version, "v1");
   assert.equal(status.operations?.length, 8);
   assert.equal(status.last_successful_refresh, status.snapshot.exported_at);

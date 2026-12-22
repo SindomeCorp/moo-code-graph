@@ -33,7 +33,7 @@ Rows are raw syntax facts. They are not resolved graph edges. This package does 
 {
   "sourceExtractDir": "./extract/latest",
   "sourceSnapshotId": "latest",
-  "indexerVersion": "0.2.0",
+  "indexerVersion": "0.2.1",
   "factSchemaVersion": "raw-code-facts/v7",
   "startedAt": "2026-06-11T00:00:00.000Z",
   "completedAt": "2026-06-11T00:00:10.000Z",

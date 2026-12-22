@@ -2,10 +2,11 @@
 
 Changes are listed by date, newest first.
 
-## Unreleased
+## v0.2.1 – Property writes and checkpoint validation
 
-- Classify indexed and range assignments as writes to the collection, including root properties. Refresh with `--force` to update an existing index built with the same version.
+- Classify indexed and range assignments as writes to the collection, including root properties. The first refresh after upgrading from v0.2.0 rebuilds the index even if the checkpoint has not changed.
 - Refuse to replace a graph when the checkpoint program count disagrees with the extracted or indexed sources.
+- Pin the ToastStunt DB extractor to 0.1.8 for case-insensitive password redaction and stricter count and extraction validation.
 
 ## v0.2.0 – Impact analysis and investigation tools
 
