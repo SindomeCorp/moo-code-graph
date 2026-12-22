@@ -1,0 +1,11 @@
+[Unit]
+Description=Forward the remote MOO code graph API to local MCP clients
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/ssh -NT -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -L 127.0.0.1:18788:127.0.0.1:8788 moo-graph-host
+Restart=always
+RestartSec=10s
+
+[Install]
+WantedBy=default.target

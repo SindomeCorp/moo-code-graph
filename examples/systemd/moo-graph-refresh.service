@@ -1,0 +1,19 @@
+[Unit]
+Description=Refresh the MOO code graph from a completed checkpoint
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=moo
+Group=moo
+WorkingDirectory=/home/moo/moo-code-graph
+# Adjust the checkpoint path and memory budget for this installation.
+ExecStart=/usr/bin/flock -n /var/lib/moo-graph/refresh.lock /usr/bin/node --max-old-space-size=256 dist/cli.js sqlite refresh /home/moo/toaststunt/db/world.db.new --out /var/lib/moo-graph/current.sqlite
+TimeoutStartSec=45min
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/moo-graph

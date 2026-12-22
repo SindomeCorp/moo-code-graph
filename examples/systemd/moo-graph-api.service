@@ -1,0 +1,22 @@
+[Unit]
+Description=MOO code graph read-only API
+After=local-fs.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=moo
+Group=moo
+WorkingDirectory=/home/moo/moo-code-graph
+ExecStart=/usr/bin/node dist/cli.js serve api /var/lib/moo-graph/current.sqlite --key-file /var/lib/moo-graph/graph.key --port 8788
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

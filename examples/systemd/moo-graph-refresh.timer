@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for a newer MOO checkpoint every 15 minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/15:00
+Persistent=true
+AccuracySec=30s
+Unit=moo-graph-refresh.service
+
+[Install]
+WantedBy=timers.target

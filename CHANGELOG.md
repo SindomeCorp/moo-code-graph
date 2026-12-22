@@ -4,6 +4,12 @@ Changes are listed by date, newest first.
 
 ## 2026-12-21
 
+### Deployment and release verification
+
+- Added a [graph operations guide](docs/graph-api.md), ready-to-edit systemd services for the API, refresh and SSH tunnel, a quarter-hour timer and an nginx HTTPS example.
+- Updated the runtime dependency lock for body-parser, proxy-addr and qs and refreshed compatible build dependencies. Fixed loading the web report from a checkout below a hidden directory.
+- Updated the ToastCore regression snapshots for two corrected upstream calls in `4b6a94d`. The expected unresolved verb count is now 24.
+
 ### Property usage and verb overrides
 
 - Added `sqlite property-usage` and `sqlite overrides` with matching authenticated POST routes. Both use existing schema 1 snapshots, source previews and snapshot-aware pagination.

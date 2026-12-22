@@ -8,6 +8,8 @@ This repo vendors `tree-sitter@0.25.0` with a build-only C++20 setting so plain 
 
 The indexer emits raw syntax facts. The optional resolver emits conservative candidate edges for receiver identities that are known from syntax or extractor metadata. You can export these results to a standalone [SQLite database](#sqlite-export).
 
+For an always-on API, follow the [Linux deployment guide](docs/graph-api.md). It covers automatic refresh, monitoring, remote access and [MCP integration](docs/graph-api.md#connect-the-client). Copy the [systemd units](examples/systemd) and [nginx virtual host](examples/nginx/moo-graph.conf) and adjust the paths for your installation.
+
 ## From Zero to Web Report
 
 This repository is intended to run from source. It is not currently released as an npm package.
@@ -124,6 +126,8 @@ The same operations are available through `await querySqlite(path, operation, op
 
 ### Start the service beside the MOO
 
+For a managed service, use the [step-by-step installation](docs/graph-api.md) instead of the manual startup and cron examples below.
+
 Use a completed, stable checkpoint. The following example assumes the service account can write a private directory at `/var/lib/moo-graph`. On Node 22 use 22.13 or later with `node:sqlite` enabled.
 
 ```sh
@@ -198,7 +202,7 @@ Use one writer per output. This example checks every 15 minutes with Linux cron 
 
 The command compares checkpoint modification times, skips an equal time and rejects older input. Use `--force` for a deliberate rollback, a checkpoint replacement with the same timestamp or a rebuild after upgrading the indexer. Point cron at the completed file, never an in-progress checkpoint.
 
-After upgrading the checkout, install its locked dependencies and verify a forced refresh on a known current checkpoint. Run the initial check separately from scheduled jobs, using the same lock. The existing key is reusable.
+After upgrading the checkout, install its locked dependencies and rebuild. Query-only updates can reuse a compatible snapshot. If an indexer change requires a forced refresh, verify that the checkpoint is current first. Run the initial check separately from scheduled jobs, using the same lock. The existing key is reusable.
 
 ```sh
 npm ci
